@@ -1,0 +1,9 @@
+/target
+*.enc
+*.enc.tmp
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.env
+.DS_Store
