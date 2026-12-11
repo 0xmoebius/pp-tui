@@ -2,7 +2,9 @@ use crate::config::{
     parse_u256, u256_to_hex, DEFAULT_IPFS_GATEWAYS, DEFAULT_LOG_CHUNK_SIZE, DEFAULT_RELAYERS,
     DEFAULT_RPC_URL,
 };
-use crate::crypto::keys::{derive_from_mnemonic, hash_nullifier, hash_precommitment, EmbeddedEoa, MasterKeys};
+use crate::crypto::keys::{
+    derive_from_mnemonic, hash_nullifier, hash_precommitment, zeroize_u256, EmbeddedEoa, MasterKeys,
+};
 use alloy::primitives::U256;
 use anyhow::{bail, Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -59,6 +61,8 @@ mod u256_hex {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultSettings {
     pub rpc_url: String,
+    #[serde(default)]
+    pub withdraw_rpc_url: Option<String>,
     pub relayers: Vec<String>,
     pub active_relayer_idx: usize,
     pub ipfs_gateways: Vec<String>,
@@ -70,6 +74,7 @@ impl Default for VaultSettings {
     fn default() -> Self {
         Self {
             rpc_url: DEFAULT_RPC_URL.to_string(),
+            withdraw_rpc_url: None,
             relayers: DEFAULT_RELAYERS.iter().map(|s| (*s).to_string()).collect(),
             active_relayer_idx: 0,
             ipfs_gateways: DEFAULT_IPFS_GATEWAYS
@@ -88,6 +93,14 @@ impl VaultSettings {
             .get(self.active_relayer_idx)
             .or_else(|| self.relayers.first())
             .map(String::as_str)
+    }
+
+    pub fn effective_withdraw_rpc(&self) -> &str {
+        self.withdraw_rpc_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.rpc_url)
     }
 }
 
@@ -114,12 +127,12 @@ pub struct StoredCommitment {
 
 impl Zeroize for StoredCommitment {
     fn zeroize(&mut self) {
-        self.nullifier = U256::ZERO;
-        self.secret = U256::ZERO;
-        self.nullifier_hash = U256::ZERO;
-        self.precommitment = U256::ZERO;
-        self.commitment = U256::ZERO;
-        self.value = U256::ZERO;
+        zeroize_u256(&mut self.nullifier);
+        zeroize_u256(&mut self.secret);
+        zeroize_u256(&mut self.nullifier_hash);
+        zeroize_u256(&mut self.precommitment);
+        zeroize_u256(&mut self.commitment);
+        zeroize_u256(&mut self.value);
         self.tx_hash.zeroize();
         self.spent_tx_hash.zeroize();
     }
@@ -154,8 +167,8 @@ pub struct PoolAccount {
 impl Zeroize for PoolAccount {
     fn zeroize(&mut self) {
         self.pool_name.zeroize();
-        self.scope = U256::ZERO;
-        self.label = U256::ZERO;
+        zeroize_u256(&mut self.scope);
+        zeroize_u256(&mut self.label);
         self.deposit.zeroize();
         for c in &mut self.children {
             c.zeroize();
@@ -202,6 +215,20 @@ pub struct NoteView {
     pub is_ragequit: bool,
     pub is_hidden: bool,
     pub change_count: usize,
+}
+
+impl Zeroize for NoteView {
+    fn zeroize(&mut self) {
+        zeroize_u256(&mut self.nullifier);
+        zeroize_u256(&mut self.secret);
+        zeroize_u256(&mut self.nullifier_hash);
+    }
+}
+
+impl Drop for NoteView {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,15 +458,6 @@ impl VaultData {
         self.notes(false, false)
     }
 
-    pub fn pool_spendable_total(&self, scope: U256, include_hidden: bool) -> U256 {
-        self.accounts
-            .iter()
-            .filter(|a| a.scope == scope && a.is_spendable() && (include_hidden || !a.hidden))
-            .fold(U256::ZERO, |acc, a| {
-                acc.saturating_add(a.current_commitment().value)
-            })
-    }
-
     pub fn hidden_count(&self, include_spent: bool) -> usize {
         self.accounts
             .iter()
@@ -452,7 +470,8 @@ impl VaultData {
 pub struct UnlockedVault {
     #[zeroize(skip)]
     pub path: PathBuf,
-    password: String,
+    salt: [u8; 32],
+    enc_key: [u8; 32],
     pub data: VaultData,
     pub master_keys: MasterKeys,
     pub eoa: EmbeddedEoa,
@@ -485,11 +504,15 @@ impl UnlockedVault {
             .collect::<Vec<_>>()
             .join(" ");
         let (master_keys, eoa) = derive_from_mnemonic(&normalized_mnemonic)?;
+        let mut salt = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let enc_key = derive_key_argon2id(password, &salt, kdf_params)?;
         let data = VaultData::new(normalized_mnemonic, settings);
 
         let vault = Self {
             path,
-            password: password.to_string(),
+            salt,
+            enc_key,
             data,
             master_keys,
             eoa,
@@ -502,11 +525,12 @@ impl UnlockedVault {
     pub fn unlock(path: PathBuf, password: &str) -> Result<Self> {
         let bytes = fs::read(&path)
             .with_context(|| format!("Failed to read vault file {}", path.display()))?;
-        let (data, kdf_params) = decrypt_vault_bytes(&bytes, password)?;
+        let (data, kdf_params, salt, enc_key) = decrypt_vault_bytes(&bytes, password)?;
         let (master_keys, eoa) = derive_from_mnemonic(&data.mnemonic)?;
         Ok(Self {
             path,
-            password: password.to_string(),
+            salt,
+            enc_key,
             data,
             master_keys,
             eoa,
@@ -515,16 +539,15 @@ impl UnlockedVault {
     }
 
     pub fn verify_password(&self, candidate: &str) -> bool {
-        // Constant-time length + byte comparison against the active password.
-        let a = self.password.as_bytes();
-        let b = candidate.as_bytes();
-        if a.len() != b.len() {
+        let Ok(mut candidate_key) = derive_key_argon2id(candidate, &self.salt, self.kdf_params)
+        else {
             return false;
-        }
+        };
         let mut diff = 0u8;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
+        for (&a, &b) in self.enc_key.iter().zip(candidate_key.iter()) {
+            diff |= a ^ b;
         }
+        candidate_key.zeroize();
         diff == 0
     }
 
@@ -537,7 +560,8 @@ impl UnlockedVault {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
-        let encrypted = encrypt_vault_data(&self.data, &self.password, self.kdf_params)?;
+        let encrypted =
+            encrypt_vault_with_key(&self.data, &self.enc_key, &self.salt, self.kdf_params)?;
 
         let tmp_path = self.path.with_extension("enc.tmp");
         {
@@ -579,10 +603,13 @@ fn derive_key_argon2id(password: &str, salt: &[u8; 32], kdf: KdfParams) -> Resul
     Ok(key)
 }
 
-fn encrypt_vault_data(data: &VaultData, password: &str, kdf: KdfParams) -> Result<Vec<u8>> {
-    let mut salt = [0u8; 32];
+fn encrypt_vault_with_key(
+    data: &VaultData,
+    key: &[u8; 32],
+    salt: &[u8; 32],
+    kdf: KdfParams,
+) -> Result<Vec<u8>> {
     let mut nonce_bytes = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
 
     let mut header = Vec::with_capacity(HEADER_LEN);
@@ -591,14 +618,11 @@ fn encrypt_vault_data(data: &VaultData, password: &str, kdf: KdfParams) -> Resul
     header.extend_from_slice(&kdf.m_kib.to_le_bytes());
     header.extend_from_slice(&kdf.t_cost.to_le_bytes());
     header.extend_from_slice(&kdf.p_cost.to_le_bytes());
-    header.extend_from_slice(&salt);
+    header.extend_from_slice(salt);
     header.extend_from_slice(&nonce_bytes);
     debug_assert_eq!(header.len(), HEADER_LEN);
 
-    let mut key = derive_key_argon2id(password, &salt, kdf)?;
-    let cipher = XChaCha20Poly1305::new((&key).into());
-    key.zeroize();
-
+    let cipher = XChaCha20Poly1305::new(key.into());
     let mut plaintext = serde_json::to_vec(data)?;
     let ciphertext = cipher
         .encrypt(
@@ -616,7 +640,7 @@ fn encrypt_vault_data(data: &VaultData, password: &str, kdf: KdfParams) -> Resul
     Ok(out)
 }
 
-fn decrypt_vault_bytes(bytes: &[u8], password: &str) -> Result<(VaultData, KdfParams)> {
+fn decrypt_vault_bytes(bytes: &[u8], password: &str) -> Result<(VaultData, KdfParams, [u8; 32], [u8; 32])> {
     if bytes.len() < HEADER_LEN + 16 {
         bail!("Vault file is truncated or corrupted");
     }
@@ -642,22 +666,34 @@ fn decrypt_vault_bytes(bytes: &[u8], password: &str) -> Result<(VaultData, KdfPa
     };
     let mut key = derive_key_argon2id(password, &salt, kdf)?;
     let cipher = XChaCha20Poly1305::new((&key).into());
-    key.zeroize();
 
-    let mut plaintext = cipher
-        .decrypt(
-            XNonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: ciphertext,
-                aad: header,
-            },
-        )
-        .map_err(|_| anyhow::anyhow!("Wrong password or corrupted vault"))?;
+    let res = cipher.decrypt(
+        XNonce::from_slice(&nonce_bytes),
+        Payload {
+            msg: ciphertext,
+            aad: header,
+        },
+    );
+    let mut plaintext = match res {
+        Ok(pt) => pt,
+        Err(_) => {
+            key.zeroize();
+            bail!("Wrong password or corrupted vault");
+        }
+    };
 
-    let data: VaultData =
-        serde_json::from_slice(&plaintext).context("Corrupted vault JSON payload")?;
+    let data_res = serde_json::from_slice::<VaultData>(&plaintext).context("Corrupted vault JSON payload");
     plaintext.zeroize();
-    Ok((data, kdf))
+    let data = match data_res {
+        Ok(d) => d,
+        Err(e) => {
+            key.zeroize();
+            return Err(e);
+        }
+    };
+    let out_key = key;
+    key.zeroize();
+    Ok((data, kdf, salt, out_key))
 }
 
 #[cfg(test)]
@@ -749,15 +785,19 @@ mod tests {
 
         let mut reopened_hidden = UnlockedVault::unlock(path.clone(), "hunter2-cypher").unwrap();
         assert_eq!(reopened_hidden.data.spendable_notes().len(), 0);
-        assert_eq!(reopened_hidden.data.pool_spendable_total(eth.scope, false), U256::ZERO);
-        assert_eq!(
-            reopened_hidden.data.pool_spendable_total(eth.scope, true),
-            U256::from(400_000_000_000_000_000u128)
-        );
         assert_eq!(reopened_hidden.data.hidden_count(false), 1);
         let all_incl_hidden = reopened_hidden.data.notes(false, true);
         assert_eq!(all_incl_hidden.len(), 1);
         assert!(all_incl_hidden[0].is_hidden);
+
+        // Consecutive saves with cached enc_key rotate random nonce cleanly
+        let before_bytes = fs::read(&path).unwrap();
+        reopened_hidden.save().unwrap();
+        let after_bytes = fs::read(&path).unwrap();
+        assert_ne!(before_bytes, after_bytes);
+        assert_eq!(reopened_hidden.data.settings.effective_withdraw_rpc(), DEFAULT_RPC_URL);
+        reopened_hidden.data.settings.withdraw_rpc_url = Some(" https://priv.rpc ".to_string());
+        assert_eq!(reopened_hidden.data.settings.effective_withdraw_rpc(), "https://priv.rpc");
 
         // Rescan merge preserves hidden flag by (scope, label)
         let mut rescanned = reopened_hidden.data.accounts[0].clone();
@@ -767,6 +807,10 @@ mod tests {
             .merge_recovered_accounts(eth.scope, vec![rescanned], 1);
         assert!(reopened_hidden.data.accounts[0].hidden);
         drop(reopened_hidden);
+
+        let reopened_after_nonce_rot = UnlockedVault::unlock(path.clone(), "hunter2-cypher").unwrap();
+        assert_eq!(reopened_after_nonce_rot.data.notes(false, true).len(), 1);
+        drop(reopened_after_nonce_rot);
 
         // Tampering ciphertext or header fails AEAD verification
         let mut raw = fs::read(&path).unwrap();

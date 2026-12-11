@@ -10,7 +10,7 @@ Minimal, fast pure-Rust terminal client (`pp`, built with `ratatui`) for **0xbow
 - **Native multi-core Groth16 prover:** Embeds SHA-256-pinned `withdraw.zkey`, `withdraw.vkey`, and `withdraw.wasm` via `ark-circom` + `ark-groth16` for sub-second proofs and local verification.
 - **Embedded isolated Deposit EOA (`m/44'/60'/2'/0/0`):** Fund one isolated address derived from your seedphrase to `approve` (including USDT reset-to-zero) and `deposit` directly without browser wallets.
 - **Persistent note hiding:** Hide small/dust notes (`[h]`) inside `vault.enc` without touching them on-chain, and reveal them anytime with `[H]`.
-- **Local ASP verification & optional Tor/SOCKS5:** Fetches the latest IPFS CID from `Entrypoint`, verifies `LeanIMT(labels).root == Entrypoint.latestRoot()`, and supports an optional SOCKS5 proxy for relayer & IPFS traffic.
+- **Local ASP verification & optional Tor/SOCKS5:** Fetches the latest IPFS CID from `Entrypoint`, verifies `LeanIMT(labels).root == Entrypoint.latestRoot()`, and supports an optional SOCKS5 proxy for RPC, relayer & IPFS traffic.
 
 ## Install & Run
 
@@ -21,6 +21,15 @@ Requires Rust `>= 1.87`. For the initial recovery scan, a log-capable mainnet RP
 cargo install --path .
 pp
 ```
+
+> **macOS `/usr/bin/pp` collision:** macOS includes a Perl script at `/usr/bin/pp`, and `/etc/zprofile` (`path_helper`) often places `/usr/bin` before `~/.cargo/bin`. To shadow it with `pp`, prepend `~/.cargo/bin` in `~/.zshrc` (not `~/.zshenv`) and refresh your shell hash table:
+>
+> ```zsh
+> echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
+> source ~/.zshrc && hash -r
+> ```
+>
+> Alternatively, symlink `~/.cargo/bin/pp` into a directory already ahead of `/usr/bin` (e.g. `/usr/local/bin/pp` or `/opt/homebrew/bin/pp`).
 
 Or build from source:
 
@@ -37,10 +46,10 @@ pp --data-dir /path/to/data
 
 ## Keybindings
 
-- **Vault (`1`):** `j`/`k` select note · `Enter` note details · `d` deposit · `w` withdraw selected note · `h` hide/unhide note · `H` toggle hidden notes · `s` toggle spent notes · `b` refresh EOA balances · `a` verify ASP · `Tab`/`2` settings · `l` lock · `q` quit
+- **Vault (`1`):** `j`/`k` select note · `Enter` note details · `d` deposit · `w` withdraw selected note · `h` hide/unhide note · `H` toggle hidden notes · `s` toggle spent notes · `c` copy Deposit EOA / Tx · `b` refresh EOA balances · `a` verify ASP · `Tab`/`2` settings · `l` lock · `q` quit
 - **Deposit modal:** `Left`/`Right` switch pool · `Ctrl+M` max EOA balance · `Ctrl+B` refresh balances · `Enter` confirm · `Esc` cancel
 - **Withdraw modal:** `Tab`/`Up`/`Down` switch field · `Ctrl+F` full note · `Ctrl+Q` fetch quote · `Left`/`Right` cycle relayer · `Space` toggle `extraGas` (ERC-20) · `Enter` quote / confirm · `Esc` cancel
-- **Settings (`2`):** `j`/`k` select · `Enter` edit · `Left`/`Right` cycle relayer · `x` export Deposit EOA private key · `r` rescan chain · `l` lock · `1`/`Esc` vault
+- **Settings (`2`):** `j`/`k` select · `Enter` edit (`RPC URL`, optional `Withdraw RPC`, etc.) · `Left`/`Right` cycle relayer · `d` remove relayer · `x` export/copy Deposit EOA private key · `r` rescan chain · `l` lock · `1`/`Esc` vault
 
 ## Supported Mainnet Pools
 

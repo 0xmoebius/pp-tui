@@ -6,7 +6,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Cell, Clear, Gauge, List, ListItem, Padding, Paragraph, Row, Table, Wrap,
+    Cell, Clear, Gauge, List, ListItem, Padding, Paragraph, Row, Table, TableState, Wrap,
 };
 use ratatui::Frame;
 
@@ -246,6 +246,12 @@ fn render_onboarding(frame: &mut Frame, area: Rect, app: &AppState) {
             format!("ERR: {err}"),
             Style::default().fg(RED).add_modifier(Modifier::BOLD),
         )));
+    } else if ob.creating {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Creating vault...",
+            Style::default().fg(AMBER),
+        )));
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -332,8 +338,7 @@ fn render_vault_tab(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let rows: Vec<Row> = notes
         .iter()
-        .enumerate()
-        .map(|(i, n)| {
+        .map(|n| {
             let decimals = pool_by_scope(n.scope).map(|p| p.decimals).unwrap_or(18);
             let val_str = format_units_short(n.value, decimals, 6);
             let (status_txt, status_style) = if n.is_ragequit {
@@ -348,14 +353,6 @@ fn render_vault_tab(frame: &mut Frame, area: Rect, app: &AppState) {
                     Some(false) => (" PENDING ASP ", badge_pending()),
                     None => (" STORED ", Style::default().fg(CYAN)),
                 }
-            };
-
-            let row_style = if i == app.selected_note_row {
-                Style::default()
-                    .bg(ROW_HIGHLIGHT)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                surface_style()
             };
 
             Row::new(vec![
@@ -376,7 +373,7 @@ fn render_vault_tab(frame: &mut Frame, area: Rect, app: &AppState) {
                     "-".to_string()
                 }),
             ])
-            .style(row_style)
+            .style(surface_style())
         })
         .collect();
 
@@ -392,11 +389,18 @@ fn render_vault_tab(frame: &mut Frame, area: Rect, app: &AppState) {
         ],
     )
     .block(panel_block(&notes_title, true))
+    .row_highlight_style(
+        Style::default()
+            .bg(ROW_HIGHLIGHT)
+            .add_modifier(Modifier::BOLD),
+    )
     .header(
         Row::new(["Pool", "Value", "Label", "Status", "Chg", "Block"])
             .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
     );
-    frame.render_widget(table, chunks[1]);
+    let selected = app.selected_note_row.min(notes.len().saturating_sub(1));
+    let mut table_state = TableState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(table, chunks[1], &mut table_state);
 }
 
 fn render_settings_tab(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -408,6 +412,14 @@ fn render_settings_tab(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let items_data = [
         ("RPC URL", s.rpc_url.clone()),
+        (
+            "Withdraw RPC",
+            s.withdraw_rpc_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or("(same as RPC URL)")
+                .to_string(),
+        ),
         (
             "Active Relayer",
             s.active_relayer().unwrap_or("(none)").to_string(),
@@ -462,7 +474,7 @@ fn render_settings_tab(frame: &mut Frame, area: Rect, app: &AppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(5),
             Constraint::Min(0),
         ])
@@ -502,8 +514,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &AppState) {
         AppMode::Unlock => "[Enter] Unlock  [q / Ctrl+C] Quit",
         AppMode::Onboarding => "[Tab] Next field  [Ctrl+G] Gen Seed  [Ctrl+S] Toggle Seed  [Space] Toggle Scan  [Enter] Init  [Ctrl+C] Quit",
         AppMode::Workspace => match app.tab {
-            WorkspaceTab::Vault => "[d] Deposit  [w] Withdraw  [h/H] Hide/Show  [s] Spent  [b] Bal  [a] ASP  [2] Settings  [l] Lock  [q] Quit",
-            WorkspaceTab::Settings => "[j/k] Select  [Enter] Edit  [Left/Right] Relayer  [x] Export EOA Key  [r] Rescan  [l] Lock  [1] Vault",
+            WorkspaceTab::Vault => "[d] Deposit  [w] Withdraw  [h/H] Hide/Show  [s] Spent  [c] Copy EOA  [b] Bal  [a] ASP  [2] Settings  [l] Lock  [q] Quit",
+            WorkspaceTab::Settings => "[j/k] Select  [Enter] Edit  [Left/Right] Relayer  [d] Del Relayer  [x] Export EOA  [r] Rescan  [l] Lock  [1] Vault",
         },
     };
 
@@ -570,7 +582,7 @@ fn render_popup(frame: &mut Frame, area: Rect, app: &AppState) {
                 Line::from(Span::styled(n.tx_hash.clone(), Style::default().fg(CYAN))),
                 Line::from(""),
                 Line::from(Span::styled(
-                    format!("[w] Withdraw  {hide_action}  [Esc] Close"),
+                    format!("[w] Withdraw  {hide_action}  [c] Copy Tx  [Esc] Close"),
                     Style::default().fg(AMBER),
                 )),
             ];
@@ -848,11 +860,14 @@ fn render_popup(frame: &mut Frame, area: Rect, app: &AppState) {
                     Style::default().fg(AMBER),
                 )));
             } else if let Some(ref q) = wf.live_quote {
-                let age_s = wf
-                    .quote_fetched_at
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                if let Some(ref n) = wf.note {
+                let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+                let remaining_s = q.fee_commitment.expiration.saturating_sub(now_ms) / 1000;
+                if remaining_s <= 5 {
+                    lines.push(Line::from(Span::styled(
+                        "Quote expired — press [Ctrl+Q] or [Enter] to refresh",
+                        Style::default().fg(AMBER),
+                    )));
+                } else if let Some(ref n) = wf.note {
                     let dec = pool_by_scope(n.scope).map(|p| p.decimals).unwrap_or(18);
                     if let Ok(amt) = crate::config::parse_units(&wf.amount_input, dec) {
                         let fee = (amt * U256::from(q.fee_bps)) / U256::from(10_000u64);
@@ -860,7 +875,7 @@ fn render_popup(frame: &mut Frame, area: Rect, app: &AppState) {
                         let change = n.value.saturating_sub(amt);
                         lines.push(Line::from(Span::styled(
                             format!(
-                                "Quote ({age_s}s): Fee {} bps | Net: {} {} | Change: {} {}",
+                                "Quote ({remaining_s}s left): Fee {} bps | Net: {} {} | Change: {} {}",
                                 q.fee_bps,
                                 format_units(net, dec),
                                 n.pool_name,
@@ -989,7 +1004,7 @@ fn render_popup(frame: &mut Frame, area: Rect, app: &AppState) {
                 )));
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    "[Esc / Enter] Close",
+                    "[c] Copy Key  [Esc / Enter] Close",
                     Style::default().fg(AMBER),
                 )));
             } else {
@@ -1026,6 +1041,7 @@ fn render_popup(frame: &mut Frame, area: Rect, app: &AppState) {
             progress_pct,
             done_message,
             is_error,
+            ..
         } => {
             let pop = centered_fixed(76, 18, area);
             frame.render_widget(Clear, pop);
@@ -1166,14 +1182,31 @@ mod tests {
                 Some(2),
             );
             vault.data.toggle_hide_note(usdt.scope, U256::from(55u64));
+            for extra in 1..=25u64 {
+                vault.data.record_deposit(
+                    eth.name,
+                    eth.scope,
+                    extra,
+                    U256::from(1000 + extra),
+                    U256::from(2000 + extra),
+                    U256::from(100_000_000_000_000_000u128),
+                    U256::from(3000 + extra),
+                    U256::from(4000 + extra),
+                    22_200_100 + extra,
+                    format!("0x{extra:02x}"),
+                    Some(extra + 2),
+                );
+            }
             app.vault = Some(vault);
             app.mode = AppMode::Workspace;
             app.tab = WorkspaceTab::Vault;
+            app.selected_note_row = 20;
 
             app.show_hidden_notes = false;
             terminal.draw(|f| render(f, &app)).unwrap();
             app.show_hidden_notes = true;
             terminal.draw(|f| render(f, &app)).unwrap();
+            app.selected_note_row = 0;
 
             app.tab = WorkspaceTab::Settings;
             terminal.draw(|f| render(f, &app)).unwrap();
@@ -1247,6 +1280,7 @@ mod tests {
                 progress_pct: Some(50),
                 done_message: None,
                 is_error: false,
+                refresh_balances_on_close: false,
             };
             terminal.draw(|f| render(f, &app)).unwrap();
 

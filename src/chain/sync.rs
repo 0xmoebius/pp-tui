@@ -411,12 +411,12 @@ async fn get_logs_with_adaptive_split<P: Provider + Clone>(
                             continue;
                         }
                         bail!(
-                            "RPC rate-limited eth_getLogs (HTTP 429 / rate limit). Switch to a log-capable RPC (e.g. Alchemy/Infura/QuickNode/local node) in [4] SETTINGS. Raw: {raw}"
+                            "RPC rate-limited eth_getLogs (HTTP 429 / rate limit). Switch to a log-capable RPC (e.g. Alchemy/Infura/QuickNode/local node) in [2] SETTINGS. Raw: {raw}"
                         );
                     }
                     RpcLogErrorClass::AuthOrForbidden => {
                         bail!(
-                            "RPC rejected historical eth_getLogs ({raw}). Switch to a log-capable RPC in [4] SETTINGS."
+                            "RPC rejected historical eth_getLogs ({raw}). Switch to a log-capable RPC in [2] SETTINGS."
                         );
                     }
                     RpcLogErrorClass::RangeTooLarge => {
@@ -670,7 +670,8 @@ pub async fn recover_notes_from_chain(
     cancel: Option<Arc<AtomicBool>>,
     progress_tx: Option<mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<RecoverySummary> {
-    let provider = build_public_provider(rpc_url)?;
+    let socks5 = vault.data.settings.socks5_proxy.clone();
+    let provider = build_public_provider(rpc_url, socks5.as_deref())?;
     let latest_block = provider
         .get_block_number()
         .await
@@ -771,77 +772,123 @@ pub async fn recover_notes_from_chain(
     })
 }
 
-/// Fast delta sync of `LeafInserted` events for a single pool prior to generating a withdrawal Merkle proof.
-/// Skips `eth_getLogs` completely when `db.leaf_count == on_chain_size`.
+/// Fast delta sync of `LeafInserted` events across all mainnet pools prior to generating a
+/// withdrawal Merkle proof so RPC queries never single out one pool.
 pub async fn sync_pool_leaves(
     rpc_url: &str,
-    pool: &PoolConfig,
+    target_pool: &PoolConfig,
     db: &ChainCacheDb,
     chunk_size: u64,
+    socks5_proxy: Option<&str>,
     progress_tx: Option<&mpsc::UnboundedSender<SyncProgress>>,
 ) -> Result<LeanImt> {
-    let provider = build_public_provider(rpc_url)?;
-    let pool_contract = IPrivacyPool::new(pool.address, &provider);
+    let provider = build_public_provider(rpc_url, socks5_proxy)?;
 
-    let (on_chain_size_u256, on_chain_root, latest_block) = tokio::try_join!(
-        async {
-            pool_contract
-                .currentTreeSize()
-                .call()
-                .await
-                .context("Failed reading pool.currentTreeSize()")
-        },
-        async {
-            pool_contract
-                .currentRoot()
-                .call()
-                .await
-                .context("Failed reading pool.currentRoot()")
-        },
-        async {
-            provider
-                .get_block_number()
-                .await
-                .context("Failed reading latest block number")
+    // Query tree sizes and roots across ALL pools in parallel + current block number.
+    let states_fut = async {
+        let mut join_set = JoinSet::new();
+        for p in &MAINNET_POOLS {
+            let prov = provider.clone();
+            join_set.spawn(async move {
+                let contract = IPrivacyPool::new(p.address, &prov);
+                let (size_u256, root) = tokio::try_join!(
+                    async {
+                        contract
+                            .currentTreeSize()
+                            .call()
+                            .await
+                            .with_context(|| format!("Failed reading {}.currentTreeSize()", p.name))
+                    },
+                    async {
+                        contract
+                            .currentRoot()
+                            .call()
+                            .await
+                            .with_context(|| format!("Failed reading {}.currentRoot()", p.name))
+                    }
+                )?;
+                Ok::<(Address, u64, alloy::primitives::U256), anyhow::Error>((
+                    p.address,
+                    size_u256.to::<u64>(),
+                    root,
+                ))
+            });
         }
-    )?;
-    let on_chain_size = on_chain_size_u256.to::<u64>();
+        let mut out = HashMap::with_capacity(MAINNET_POOLS.len());
+        while let Some(res) = join_set.join_next().await {
+            let (addr, sz, root) = res??;
+            out.insert(addr, (sz, root));
+        }
+        Ok::<HashMap<Address, (u64, alloy::primitives::U256)>, anyhow::Error>(out)
+    };
 
-    let cached_count = db.leaf_count(pool.address)?;
-    if cached_count == on_chain_size && on_chain_size > 0 {
-        let leaves = db.load_leaves(pool.address)?;
-        let tree = LeanImt::from_leaves(&leaves);
-        if tree.root() == Some(on_chain_root) {
-            return Ok(tree);
+    let (pool_states, latest_block) = tokio::try_join!(states_fut, async {
+        provider
+            .get_block_number()
+            .await
+            .context("Failed reading latest block number")
+    })?;
+
+    let (target_size, target_root) = pool_states
+        .get(&target_pool.address)
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("Missing on-chain state for {}", target_pool.name))?;
+
+    let target_cached = db.leaf_count(target_pool.address)?;
+    if target_cached == target_size {
+        if target_size == 0 {
+            return Ok(LeanImt::new());
+        }
+        if let Ok(leaves) = db.load_leaves(target_pool.address) {
+            let tree = LeanImt::from_leaves(&leaves);
+            if tree.root() == Some(target_root) {
+                return Ok(tree);
+            }
         }
     }
 
-    let cursor = db.get_sync_cursor(pool.address)?;
-    let from_block = cursor
-        .and_then(|c| {
-            if c.last_leaves_block > 0 && cached_count > 0 {
-                Some(c.last_leaves_block.saturating_add(1))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(pool.deployment_block)
-        .max(pool.deployment_block);
+    // Build delta ranges for ALL stale pools so eth_getLogs never fingerprints the target pool alone.
+    let mut stale_starts: Vec<(&PoolConfig, u64)> = Vec::new();
+    for p in &MAINNET_POOLS {
+        let Some(&(on_chain_size, _)) = pool_states.get(&p.address) else {
+            continue;
+        };
+        let cached_count = db.leaf_count(p.address)?;
+        if cached_count == on_chain_size && (cached_count > 0 || on_chain_size == 0) {
+            continue;
+        }
+        if cached_count > on_chain_size {
+            db.clear_pool_leaves(p.address)?;
+        }
+        let cursor = db.get_sync_cursor(p.address)?;
+        let from_block = cursor
+            .and_then(|c| {
+                if c.last_leaves_block > 0 && cached_count > 0 && cached_count <= on_chain_size {
+                    Some(c.last_leaves_block.saturating_add(1))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(p.deployment_block)
+            .max(p.deployment_block);
+        if from_block <= latest_block {
+            stale_starts.push((p, from_block));
+        }
+    }
 
     let leaf_sigs = [IPrivacyPool::LeafInserted::SIGNATURE_HASH];
-    if from_block <= latest_block {
-        let single = [(pool, from_block)];
+    if let Some(min_from) = stale_starts.iter().map(|(_, s)| *s).min() {
         fetch_multi_pool_range_adaptive(
             &provider,
-            &single,
+            &stale_starts,
             db,
-            from_block,
+            min_from,
             latest_block,
             chunk_size,
             &leaf_sigs,
             false,
             true,
-            pool.name,
+            "ALL",
             "Syncing Merkle leaves",
             None,
             progress_tx,
@@ -849,41 +896,41 @@ pub async fn sync_pool_leaves(
         .await?;
     }
 
-    if let Ok(leaves) = db.load_leaves(pool.address) {
-        if leaves.len() as u64 == on_chain_size {
+    if let Ok(leaves) = db.load_leaves(target_pool.address) {
+        if leaves.len() as u64 == target_size {
             let tree = LeanImt::from_leaves(&leaves);
-            if tree.root() == Some(on_chain_root) || on_chain_size == 0 {
+            if target_size == 0 || tree.root() == Some(target_root) {
                 return Ok(tree);
             }
         }
     }
 
-    // Fallback: rebuild leaf cache cleanly from deployment block if delta missed an older gap or reorg.
-    db.clear_pool_leaves(pool.address)?;
-    let single = [(pool, pool.deployment_block)];
+    // Fallback: rebuild target pool leaf cache cleanly from deployment block if delta missed a gap/reorg.
+    db.clear_pool_leaves(target_pool.address)?;
+    let single = [(target_pool, target_pool.deployment_block)];
     fetch_multi_pool_range_adaptive(
         &provider,
         &single,
         db,
-        pool.deployment_block,
+        target_pool.deployment_block,
         latest_block,
         chunk_size,
         &leaf_sigs,
         false,
         true,
-        pool.name,
+        target_pool.name,
         "Rebuilding Merkle tree",
         None,
         progress_tx,
     )
     .await?;
 
-    let leaves = db.load_leaves(pool.address)?;
+    let leaves = db.load_leaves(target_pool.address)?;
     let tree = LeanImt::from_leaves(&leaves);
-    if on_chain_size > 0 && tree.root() != Some(on_chain_root) {
+    if target_size > 0 && tree.root() != Some(target_root) {
         bail!(
-            "State tree root mismatch for {} after full sync (expected {on_chain_root:#x}, got {:?})",
-            pool.name,
+            "State tree root mismatch for {} after full sync (expected {target_root:#x}, got {:?})",
+            target_pool.name,
             tree.root()
         );
     }
@@ -998,7 +1045,7 @@ mod tests {
             .as_nanos();
         let db_path = std::env::temp_dir().join(format!("pp_tui_live_mev_{nanos}.sqlite"));
         let db = ChainCacheDb::open(&db_path).unwrap();
-        let provider = build_public_provider("https://rpc.mevblocker.io").unwrap();
+        let provider = build_public_provider("https://rpc.mevblocker.io", None).unwrap();
         let sigs = [
             IPrivacyPool::Deposited::SIGNATURE_HASH,
             IPrivacyPool::Withdrawn::SIGNATURE_HASH,

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -52,6 +52,7 @@ pub struct OnboardingState {
     pub confirm_password: String,
     pub run_initial_scan: bool,
     pub focused_field: usize, // 0=mnemonic, 1=rpc, 2=pass, 3=confirm, 4=scan checkbox
+    pub creating: bool,
     pub error: Option<String>,
 }
 
@@ -65,6 +66,7 @@ impl Default for OnboardingState {
             confirm_password: String::new(),
             run_initial_scan: true,
             focused_field: 0,
+            creating: false,
             error: None,
         }
     }
@@ -86,14 +88,13 @@ pub struct WithdrawForm {
     pub extra_gas: bool,
     pub focused: usize, // 0=amount, 1=recipient, 2=relayer, 3=extraGas
     pub live_quote: Option<QuoteResponse>,
-    pub quote_fetched_at: Option<Instant>,
     pub quote_loading: bool,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SettingsForm {
-    pub selected_field: usize, // 0=rpc, 1=active_relayer, 2=add_relayer, 3=ipfs_gw, 4=socks5, 5=chunk_size
+    pub selected_field: usize, // 0=rpc, 1=withdraw_rpc, 2=active_relayer, 3=add_relayer, 4=ipfs_gw, 5=socks5, 6=chunk_size
     pub editing: bool,
     pub edit_buf: String,
     pub status: Option<String>,
@@ -133,11 +134,11 @@ pub enum Popup {
         progress_pct: Option<u16>,
         done_message: Option<String>,
         is_error: bool,
+        refresh_balances_on_close: bool,
     },
 }
 
 pub struct AppState {
-    pub data_dir: PathBuf,
     pub vault_path: PathBuf,
     pub db_path: PathBuf,
     pub mode: AppMode,
@@ -156,7 +157,6 @@ pub struct AppState {
     pub eoa_balances: Vec<EoaPoolBalance>,
     pub balances_loading: bool,
     pub asp_approved_labels: Option<HashSet<U256>>,
-    pub asp_root: Option<U256>,
     pub asp_set_index: Option<u64>,
     pub asp_loading: bool,
     pub prover_ready: bool,
@@ -182,7 +182,6 @@ impl AppState {
         };
 
         Self {
-            data_dir,
             vault_path,
             db_path,
             mode,
@@ -198,7 +197,6 @@ impl AppState {
             eoa_balances: Vec::new(),
             balances_loading: false,
             asp_approved_labels: None,
-            asp_root: None,
             asp_set_index: None,
             asp_loading: false,
             prover_ready: false,
@@ -255,17 +253,38 @@ impl AppState {
             .map(|set| set.contains(&label))
     }
 
-    pub fn lock_vault(&mut self) {
-        self.vault = None; // Drops UnlockedVault -> ZeroizeOnDrop wipes mnemonic & keys
-        self.unlock = UnlockState::default();
+    pub fn clear_popup_zeroizing(&mut self) {
+        if let Popup::ExportKeyPrompt {
+            ref mut password,
+            ref mut revealed_hex,
+            ..
+        } = self.popup
+        {
+            password.zeroize();
+            if let Some(ref mut hex_key) = revealed_hex {
+                hex_key.zeroize();
+            }
+        }
         self.popup = Popup::None;
+    }
+
+    pub fn lock_vault(&mut self) {
+        self.vault = None; // Drops UnlockedVault -> ZeroizeOnDrop wipes enc_key, mnemonic & keys
+        self.unlock.password.zeroize();
+        self.unlock = UnlockState::default();
+        self.onboarding.mnemonic.zeroize();
+        self.onboarding.password.zeroize();
+        self.onboarding.confirm_password.zeroize();
+        self.onboarding.creating = false;
+        self.clear_popup_zeroizing();
         self.recovery_cancel = None;
         self.tab = WorkspaceTab::Vault;
         self.show_hidden_notes = false;
         self.show_spent_notes = false;
         self.withdraw.note = None;
+        self.withdraw.amount_input.zeroize();
+        self.withdraw.recipient_input.zeroize();
         self.withdraw.live_quote = None;
-        self.withdraw.quote_fetched_at = None;
         self.mode = AppMode::Unlock;
         self.status_banner = "Vault locked".to_string();
     }

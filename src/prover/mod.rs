@@ -1,4 +1,5 @@
 use crate::config::SNARK_SCALAR_FIELD;
+use crate::crypto::keys::zeroize_u256;
 use crate::crypto::poseidon::{fr_to_u256, u256_to_fr};
 use alloy::primitives::U256;
 use anyhow::{bail, Context, Result};
@@ -58,6 +59,18 @@ pub struct WithdrawCircuitInput {
     pub state_index: u64,
     pub asp_siblings: Vec<U256>,
     pub asp_index: u64,
+}
+
+impl Drop for WithdrawCircuitInput {
+    fn drop(&mut self) {
+        zeroize_u256(&mut self.withdrawn_value);
+        zeroize_u256(&mut self.label);
+        zeroize_u256(&mut self.existing_value);
+        zeroize_u256(&mut self.existing_nullifier);
+        zeroize_u256(&mut self.existing_secret);
+        zeroize_u256(&mut self.new_nullifier);
+        zeroize_u256(&mut self.new_secret);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,10 +147,6 @@ impl WithdrawProver {
             Ok(p) => Ok(p),
             Err(msg) => bail!("Prover initialization failed: {msg}"),
         }
-    }
-
-    pub fn is_initialized() -> bool {
-        matches!(PROVER_INSTANCE.get(), Some(Ok(_)))
     }
 
     fn init() -> Result<Self> {

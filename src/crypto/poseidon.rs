@@ -2,6 +2,24 @@ use alloy::primitives::U256;
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
 use light_poseidon::{Poseidon, PoseidonHasher};
+use std::cell::RefCell;
+
+thread_local! {
+    static POSEIDON_CACHE: RefCell<[Option<Poseidon<Fr>>; 3]> =
+        const { RefCell::new([None, None, None]) };
+}
+
+fn poseidon_cached(width: usize, inputs: &[Fr]) -> U256 {
+    let out = POSEIDON_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slot = &mut cache[width - 1];
+        let hasher = slot.get_or_insert_with(|| {
+            Poseidon::<Fr>::new_circom(width).expect("valid circom poseidon width")
+        });
+        hasher.hash(inputs).expect("poseidon hash succeeds")
+    });
+    fr_to_u256(out)
+}
 
 #[inline]
 pub fn u256_to_fr(val: U256) -> Fr {
@@ -20,27 +38,15 @@ pub fn bytes_be_to_fr_mod(bytes: &[u8]) -> Fr {
 }
 
 pub fn poseidon1(a: U256) -> U256 {
-    let mut hasher = Poseidon::<Fr>::new_circom(1).expect("valid circom poseidon width 1");
-    let out = hasher
-        .hash(&[u256_to_fr(a)])
-        .expect("poseidon1 hash succeeds");
-    fr_to_u256(out)
+    poseidon_cached(1, &[u256_to_fr(a)])
 }
 
 pub fn poseidon2(a: U256, b: U256) -> U256 {
-    let mut hasher = Poseidon::<Fr>::new_circom(2).expect("valid circom poseidon width 2");
-    let out = hasher
-        .hash(&[u256_to_fr(a), u256_to_fr(b)])
-        .expect("poseidon2 hash succeeds");
-    fr_to_u256(out)
+    poseidon_cached(2, &[u256_to_fr(a), u256_to_fr(b)])
 }
 
 pub fn poseidon3(a: U256, b: U256, c: U256) -> U256 {
-    let mut hasher = Poseidon::<Fr>::new_circom(3).expect("valid circom poseidon width 3");
-    let out = hasher
-        .hash(&[u256_to_fr(a), u256_to_fr(b), u256_to_fr(c)])
-        .expect("poseidon3 hash succeeds");
-    fr_to_u256(out)
+    poseidon_cached(3, &[u256_to_fr(a), u256_to_fr(b), u256_to_fr(c)])
 }
 
 #[cfg(test)]

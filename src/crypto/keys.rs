@@ -11,12 +11,28 @@ pub const PATH_MASTER_NULLIFIER: &str = "m/44'/60'/0'/0/0";
 pub const PATH_MASTER_SECRET: &str = "m/44'/60'/1'/0/0";
 pub const PATH_EMBEDDED_EOA: &str = "m/44'/60'/2'/0/0";
 
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub fn zeroize_u256(val: &mut U256) {
+    // SAFETY: U256 is 256 bits = 4 * 64 bits with no unused padding bits; zeroing all limbs is valid.
+    unsafe { val.as_limbs_mut() }.zeroize();
+}
+
+#[derive(Clone)]
 pub struct MasterKeys {
-    #[zeroize(skip)]
     pub master_nullifier: U256,
-    #[zeroize(skip)]
     pub master_secret: U256,
+}
+
+impl Zeroize for MasterKeys {
+    fn zeroize(&mut self) {
+        zeroize_u256(&mut self.master_nullifier);
+        zeroize_u256(&mut self.master_secret);
+    }
+}
+
+impl Drop for MasterKeys {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl std::fmt::Debug for MasterKeys {
@@ -107,8 +123,10 @@ pub fn derive_from_mnemonic(mnemonic: &str) -> Result<(MasterKeys, EmbeddedEoa)>
     let x2 = root
         .derive_path(PATH_EMBEDDED_EOA)
         .map_err(|e| anyhow::anyhow!("BIP32 derive 2' failed: {e}"))?;
-    let k2_bytes: [u8; 32] = AsRef::<SigningKey>::as_ref(&x2).to_bytes().into();
-    let eoa = EmbeddedEoa::from_bytes(k2_bytes)?;
+    let mut k2_bytes: [u8; 32] = AsRef::<SigningKey>::as_ref(&x2).to_bytes().into();
+    let eoa_res = EmbeddedEoa::from_bytes(k2_bytes);
+    k2_bytes.zeroize();
+    let eoa = eoa_res?;
 
     Ok((
         MasterKeys {
@@ -222,5 +240,16 @@ mod tests {
             wsec0,
             parse_u256("5150172498029748240397054613955895194734258687700970745261336666829740355889").unwrap()
         );
+    }
+
+    #[test]
+    fn test_master_keys_zeroize() {
+        let mut keys = MasterKeys {
+            master_nullifier: U256::from(123_456_789u64),
+            master_secret: U256::from(987_654_321u64),
+        };
+        keys.zeroize();
+        assert_eq!(keys.master_nullifier, U256::ZERO);
+        assert_eq!(keys.master_secret, U256::ZERO);
     }
 }

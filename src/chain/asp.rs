@@ -44,8 +44,9 @@ async fn query_association_set<P: alloy::providers::Provider>(
 async fn find_latest_association_set(
     rpc_url: &str,
     hint_idx: u64,
+    socks5_proxy: Option<&str>,
 ) -> Result<OnChainAspEntry> {
-    let provider = build_public_provider(rpc_url)?;
+    let provider = build_public_provider(rpc_url, socks5_proxy)?;
     let ep = IEntrypoint::new(ENTRYPOINT_ADDRESS, &provider);
 
     // Ensure our lower bound is actually a valid entry
@@ -198,7 +199,7 @@ pub async fn fetch_and_verify_asp(
     let cached = db.get_asp_cache()?;
     let hint_idx = cached.as_ref().map(|c| c.set_index).unwrap_or(0);
 
-    let entry = find_latest_association_set(rpc_url, hint_idx).await?;
+    let entry = find_latest_association_set(rpc_url, hint_idx, socks5_proxy).await?;
 
     if let Some(ref c) = cached {
         if c.root == entry.root && !c.labels.is_empty() {

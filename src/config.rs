@@ -109,12 +109,6 @@ pub fn pool_by_scope(scope: U256) -> Option<&'static PoolConfig> {
     MAINNET_POOLS.iter().find(|p| p.scope == scope)
 }
 
-pub fn pool_by_name(name: &str) -> Option<&'static PoolConfig> {
-    MAINNET_POOLS
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
-}
-
 pub fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = override_dir {
         return dir;

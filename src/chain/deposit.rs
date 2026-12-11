@@ -9,6 +9,7 @@ use crate::vault::UnlockedVault;
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -37,8 +38,9 @@ pub struct DepositReceiptInfo {
 pub async fn fetch_eoa_balances_and_configs(
     rpc_url: &str,
     eoa_address: Address,
+    socks5_proxy: Option<&str>,
 ) -> Result<Vec<EoaPoolBalance>> {
-    let provider = build_public_provider(rpc_url)?;
+    let provider = build_public_provider(rpc_url, socks5_proxy)?;
 
     let mut join_set = JoinSet::new();
     for (idx, pool) in MAINNET_POOLS.iter().enumerate() {
@@ -105,6 +107,32 @@ pub async fn fetch_eoa_balances_and_configs(
     Ok(ordered.into_iter().map(|(_, b)| b).collect())
 }
 
+pub async fn fetch_all_pool_max_relay_fees(
+    rpc_url: &str,
+    socks5_proxy: Option<&str>,
+) -> Result<HashMap<Address, u64>> {
+    let provider = build_public_provider(rpc_url, socks5_proxy)?;
+    let mut join_set = JoinSet::new();
+    for pool in &MAINNET_POOLS {
+        let p = provider.clone();
+        join_set.spawn(async move {
+            let ep = IEntrypoint::new(ENTRYPOINT_ADDRESS, &p);
+            let cfg = ep
+                .assetConfig(pool.asset)
+                .call()
+                .await
+                .with_context(|| format!("Failed reading assetConfig for {}", pool.name))?;
+            Ok::<(Address, u64), anyhow::Error>((pool.address, cfg.maxRelayFeeBPS.to::<u64>()))
+        });
+    }
+    let mut fees = HashMap::with_capacity(MAINNET_POOLS.len());
+    while let Some(res) = join_set.join_next().await {
+        let (addr, bps) = res??;
+        fees.insert(addr, bps);
+    }
+    Ok(fees)
+}
+
 pub fn preview_net_deposit(gross_amount: U256, vetting_fee_bps: u64) -> U256 {
     let fee = (gross_amount * U256::from(vetting_fee_bps)) / U256::from(10_000u64);
     gross_amount.saturating_sub(fee)
@@ -127,7 +155,8 @@ pub async fn execute_deposit(
     emit("Checking balance & pool config...");
     let signer = vault.eoa.signer()?;
     let eoa_address = signer.address();
-    let provider = build_wallet_provider(rpc_url, signer)?;
+    let socks5 = vault.data.settings.socks5_proxy.clone();
+    let provider = build_wallet_provider(rpc_url, signer, socks5.as_deref())?;
     let ep_read = IEntrypoint::new(ENTRYPOINT_ADDRESS, &provider);
 
     let cfg = ep_read

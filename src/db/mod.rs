@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_CONSECUTIVE_MISSES: u64 = 10;
 
@@ -77,6 +77,11 @@ impl ChainCacheDb {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(path)
             .with_context(|| format!("Failed opening sqlite cache at {}", path.display()))?;
@@ -140,9 +145,27 @@ impl ChainCacheDb {
             );
             "#,
         )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(path, mode.clone());
+            let mut wal = path.as_os_str().to_os_string();
+            wal.push("-wal");
+            let _ = std::fs::set_permissions(Path::new(&wal), mode.clone());
+            let mut shm = path.as_os_str().to_os_string();
+            shm.push("-shm");
+            let _ = std::fs::set_permissions(Path::new(&shm), mode);
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite cache mutex poisoned"))
     }
 
     fn pool_key(pool: Address) -> String {
@@ -150,7 +173,7 @@ impl ChainCacheDb {
     }
 
     pub fn get_sync_cursor(&self, pool: Address) -> Result<Option<PoolSyncCursor>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let row = conn
             .query_row(
                 "SELECT last_synced_block, last_leaves_block FROM pool_sync_state WHERE pool_address = ?1",
@@ -166,37 +189,8 @@ impl ChainCacheDb {
         Ok(row)
     }
 
-    pub fn set_sync_cursor(
-        &self,
-        pool: Address,
-        last_synced_block: Option<u64>,
-        last_leaves_block: Option<u64>,
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let cur: (i64, i64) = conn
-            .query_row(
-                "SELECT last_synced_block, last_leaves_block FROM pool_sync_state WHERE pool_address = ?1",
-                params![Self::pool_key(pool)],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .unwrap_or((0, 0));
-
-        let synced = last_synced_block.map(|v| v as i64).unwrap_or(cur.0);
-        let leaves = last_leaves_block.map(|v| v as i64).unwrap_or(cur.1);
-        conn.execute(
-            "INSERT INTO pool_sync_state (pool_address, last_synced_block, last_leaves_block)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(pool_address) DO UPDATE SET
-               last_synced_block = MAX(last_synced_block, excluded.last_synced_block),
-               last_leaves_block = MAX(last_leaves_block, excluded.last_leaves_block)",
-            params![Self::pool_key(pool), synced, leaves],
-        )?;
-        Ok(())
-    }
-
     pub fn clear_pool_leaves(&self, pool: Address) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM leaves WHERE pool_address = ?1",
@@ -222,7 +216,7 @@ impl ChainCacheDb {
         last_leaves_block: Option<u64>,
     ) -> Result<()> {
         let key = Self::pool_key(pool);
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
         if !deposits.is_empty() {
@@ -326,7 +320,7 @@ impl ChainCacheDb {
     }
 
     pub fn load_leaves(&self, pool: Address) -> Result<Vec<U256>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT leaf_index, commitment FROM leaves WHERE pool_address = ?1 ORDER BY leaf_index ASC",
         )?;
@@ -350,7 +344,7 @@ impl ChainCacheDb {
     }
 
     pub fn leaf_count(&self, pool: Address) -> Result<u64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM leaves WHERE pool_address = ?1",
             params![Self::pool_key(pool)],
@@ -360,7 +354,7 @@ impl ChainCacheDb {
     }
 
     pub fn load_leaf_index_map(&self, pool: Address) -> Result<HashMap<U256, u64>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let mut stmt =
             conn.prepare("SELECT commitment, leaf_index FROM leaves WHERE pool_address = ?1")?;
         let rows = stmt.query_map(params![Self::pool_key(pool)], |r| {
@@ -375,7 +369,7 @@ impl ChainCacheDb {
     }
 
     pub fn has_cached_precommitment(&self, pool: Address, precommitment: U256) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM deposits WHERE pool_address = ?1 AND precommitment = ?2 LIMIT 1",
@@ -390,7 +384,7 @@ impl ChainCacheDb {
         &self,
         pool: Address,
     ) -> Result<HashMap<U256, CachedDeposit>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT tx_hash, log_index, depositor, commitment, label, value, precommitment, block_number
              FROM deposits WHERE pool_address = ?1",
@@ -436,7 +430,7 @@ impl ChainCacheDb {
         &self,
         pool: Address,
     ) -> Result<HashMap<U256, CachedWithdrawal>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT spent_nullifier, new_commitment, value, processooor, block_number, tx_hash
              FROM withdrawals WHERE pool_address = ?1",
@@ -470,7 +464,7 @@ impl ChainCacheDb {
     }
 
     pub fn load_ragequits_by_label(&self, pool: Address) -> Result<HashMap<U256, CachedRagequit>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT label, commitment, value, ragequitter, block_number, tx_hash
              FROM ragequits WHERE pool_address = ?1",
@@ -503,7 +497,7 @@ impl ChainCacheDb {
     }
 
     pub fn get_asp_cache(&self) -> Result<Option<CachedAsp>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let row = conn
             .query_row(
                 "SELECT set_index, root, ipfs_cid, timestamp, labels_json FROM asp_cache WHERE id = 1",
@@ -537,7 +531,7 @@ impl ChainCacheDb {
     }
 
     pub fn set_asp_cache(&self, asp: &CachedAsp) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock()?;
         let label_strs: Vec<String> = asp.labels.iter().map(|l| u256_to_hex(*l)).collect();
         let labels_json = serde_json::to_string(&label_strs)?;
         conn.execute(

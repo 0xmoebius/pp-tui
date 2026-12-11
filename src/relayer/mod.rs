@@ -1,5 +1,6 @@
 use crate::chain::asp::fetch_and_verify_asp;
-use crate::chain::contracts::{build_http_client, build_public_provider, IEntrypoint, IPrivacyPool};
+use crate::chain::contracts::build_http_client;
+use crate::chain::deposit::fetch_all_pool_max_relay_fees;
 use crate::chain::sync::sync_pool_leaves;
 use crate::config::{ENTRYPOINT_ADDRESS, MAINNET_CHAIN_ID, PoolConfig};
 use crate::crypto::context::{calculate_context, decode_relay_data};
@@ -8,35 +9,9 @@ use crate::db::ChainCacheDb;
 use crate::prover::{SnarkJsProof, SnarkJsProofBundle, WithdrawCircuitInput, WithdrawProver};
 use crate::vault::{NoteView, UnlockedVault};
 use alloy::primitives::{Address, U256};
-use alloy::providers::Provider;
-use alloy::rpc::types::TransactionReceipt;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RelayerDetailsRaw {
-    #[serde(rename = "feeBPS")]
-    pub fee_bps: String,
-    #[serde(rename = "feeReceiverAddress")]
-    pub fee_receiver_address: Address,
-    #[serde(rename = "chainId")]
-    pub chain_id: u64,
-    #[serde(rename = "assetAddress")]
-    pub asset_address: Address,
-    #[serde(rename = "minWithdrawAmount")]
-    pub min_withdraw_amount: Option<String>,
-    #[serde(rename = "maxGasPrice")]
-    pub max_gas_price: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RelayerDetails {
-    pub fee_bps: u64,
-    pub fee_receiver_address: Address,
-    pub min_withdraw_amount: U256,
-    pub max_gas_price: Option<U256>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeeCommitment {
@@ -130,46 +105,6 @@ pub struct WithdrawalResult {
 
 fn normalize_base(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
-}
-
-pub async fn fetch_relayer_details(
-    relayer_url: &str,
-    asset: Address,
-    socks5_proxy: Option<&str>,
-) -> Result<RelayerDetails> {
-    let client = build_http_client(socks5_proxy, 20)?;
-    let url = format!(
-        "{}/relayer/details?chainId={MAINNET_CHAIN_ID}&assetAddress={asset:?}",
-        normalize_base(relayer_url)
-    );
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("GET {url} failed"))?;
-    let status = resp.status();
-    let text = resp.text().await?;
-    if !status.is_success() {
-        bail!("Relayer details error ({status}): {text}");
-    }
-    let raw: RelayerDetailsRaw =
-        serde_json::from_str(&text).context("Failed parsing relayer details JSON")?;
-
-    Ok(RelayerDetails {
-        fee_bps: raw.fee_bps.parse::<u64>()?,
-        fee_receiver_address: raw.fee_receiver_address,
-        min_withdraw_amount: raw
-            .min_withdraw_amount
-            .as_deref()
-            .map(|s| U256::from_str_radix(s, 10))
-            .transpose()?
-            .unwrap_or(U256::ZERO),
-        max_gas_price: raw
-            .max_gas_price
-            .as_deref()
-            .map(|s| U256::from_str_radix(s, 10))
-            .transpose()?,
-    })
 }
 
 pub async fn fetch_relayer_quote(
@@ -302,7 +237,6 @@ async fn submit_relay_request(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_withdrawal(
-    rpc_url: &str,
     relayer_url: &str,
     vault: &mut UnlockedVault,
     db: &ChainCacheDb,
@@ -311,6 +245,8 @@ pub async fn execute_withdrawal(
     withdraw_amount: U256,
     recipient: Address,
     extra_gas: bool,
+    approved_quote: QuoteResponse,
+    cached_max_relay_fee_bps: Option<u64>,
     progress_tx: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<WithdrawalResult> {
     let emit = |msg: &str| {
@@ -329,12 +265,14 @@ pub async fn execute_withdrawal(
         bail!("Refusing to withdraw to embedded deposit EOA (links deposit & withdrawal)");
     }
 
+    let withdraw_rpc = vault.data.settings.effective_withdraw_rpc().to_string();
     let socks5 = vault.data.settings.socks5_proxy.clone();
     let gateways = vault.data.settings.ipfs_gateways.clone();
     let chunk_size = vault.data.settings.log_chunk_size;
 
-    emit("Syncing state tree...");
-    let state_tree = sync_pool_leaves(rpc_url, pool, db, chunk_size, None).await?;
+    emit("Syncing state trees...");
+    let state_tree =
+        sync_pool_leaves(&withdraw_rpc, pool, db, chunk_size, socks5.as_deref(), None).await?;
     let state_leaf_idx = state_tree.index_of(note.commitment).ok_or_else(|| {
         anyhow::anyhow!(
             "Note commitment {} not found in pool state tree",
@@ -345,7 +283,7 @@ pub async fn execute_withdrawal(
 
     emit("Syncing ASP tree...");
     let asp_state =
-        fetch_and_verify_asp(rpc_url, db, &gateways, socks5.as_deref()).await?;
+        fetch_and_verify_asp(&withdraw_rpc, db, &gateways, socks5.as_deref()).await?;
     let asp_leaf_idx = asp_state.tree.index_of(note.label).ok_or_else(|| {
         anyhow::anyhow!(
             "Deposit label is not yet approved in the latest ASP tree (Pending ASP)"
@@ -353,31 +291,44 @@ pub async fn execute_withdrawal(
     })?;
     let asp_proof = asp_state.tree.generate_proof(asp_leaf_idx)?;
 
-    emit("Fetching relayer quote...");
-    let provider = build_public_provider(rpc_url)?;
-    let ep = IEntrypoint::new(ENTRYPOINT_ADDRESS, &provider);
-    let cfg = ep
-        .assetConfig(pool.asset)
-        .call()
-        .await
-        .context("Failed reading Entrypoint.assetConfig")?;
-    let max_relay_bps = cfg.maxRelayFeeBPS.to::<u64>();
-
-    let quote = fetch_relayer_quote(
-        relayer_url,
-        pool,
-        withdraw_amount,
-        recipient,
-        extra_gas,
-        Some(max_relay_bps),
-        socks5.as_deref(),
-    )
-    .await?;
-
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-    if quote.fee_commitment.expiration <= now_ms.saturating_add(3_000) {
-        bail!("Relayer quote expired too quickly; retry quote");
-    }
+    let quote = if approved_quote.fee_commitment.expiration > now_ms.saturating_add(5_000) {
+        approved_quote
+    } else {
+        emit("Refreshing expiring relayer quote...");
+        let max_relay_bps = match cached_max_relay_fee_bps {
+            Some(bps) => bps,
+            None => {
+                let fees =
+                    fetch_all_pool_max_relay_fees(&withdraw_rpc, socks5.as_deref()).await?;
+                fees.get(&pool.address)
+                    .copied()
+                    .ok_or_else(|| anyhow::anyhow!("Missing maxRelayFeeBPS for {}", pool.name))?
+            }
+        };
+        let fresh = fetch_relayer_quote(
+            relayer_url,
+            pool,
+            withdraw_amount,
+            recipient,
+            extra_gas,
+            Some(max_relay_bps),
+            socks5.as_deref(),
+        )
+        .await?;
+        if fresh.fee_bps > approved_quote.fee_bps {
+            bail!(
+                "Relayer fee increased from {} to {} bps after confirmation; aborting",
+                approved_quote.fee_bps,
+                fresh.fee_bps
+            );
+        }
+        let now_after = chrono::Utc::now().timestamp_millis() as u64;
+        if fresh.fee_commitment.expiration <= now_after.saturating_add(3_000) {
+            bail!("Relayer quote expired too quickly; retry quote");
+        }
+        fresh
+    };
 
     let context = calculate_context(ENTRYPOINT_ADDRESS, &quote.withdrawal_data_bytes, pool.scope);
     let (new_nullifier, new_secret) =
@@ -431,24 +382,9 @@ pub async fn execute_withdrawal(
         .clone()
         .ok_or_else(|| anyhow::anyhow!("Relayer returned success without txHash"))?;
 
-    // Best-effort receipt poll so we capture blockNumber and change leaf_index immediately
-    emit(&format!("Relayed {tx_hash}. Waiting briefly for receipt..."));
-    let mut block_number = 0u64;
-    let mut new_leaf_index: Option<u64> = None;
-
-    if let Ok(parsed_hash) = tx_hash.parse::<alloy::primitives::B256>() {
-        for _ in 0..15 {
-            if let Ok(Some(receipt)) = provider.get_transaction_receipt(parsed_hash).await {
-                let (blk, leaf_idx) = extract_withdrawal_receipt_info(&receipt, pool.address, new_commitment);
-                block_number = blk;
-                new_leaf_index = leaf_idx;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        }
-    }
-
-    emit("Updating vault...");
+    // Do NOT poll eth_getTransactionReceipt(tx_hash) over RPC to avoid linking
+    // the withdrawal tx hash to your RPC identity; leaf_index syncs locally on next withdraw.
+    emit(&format!("Relayed {tx_hash}. Updating vault..."));
     vault.data.record_withdrawal(
         pool.scope,
         note.label,
@@ -457,9 +393,9 @@ pub async fn execute_withdrawal(
         new_nullifier,
         new_secret,
         new_commitment,
-        block_number,
+        0,
         tx_hash.clone(),
-        new_leaf_index,
+        None,
     )?;
     vault.save()?;
 
@@ -471,25 +407,4 @@ pub async fn execute_withdrawal(
         change_amount,
         prove_ms,
     })
-}
-
-fn extract_withdrawal_receipt_info(
-    receipt: &TransactionReceipt,
-    pool_address: Address,
-    new_commitment: U256,
-) -> (u64, Option<u64>) {
-    let blk = receipt.block_number.unwrap_or(0);
-    let mut leaf_idx = None;
-    for log in receipt.inner.logs() {
-        if log.address() != pool_address {
-            continue;
-        }
-        if let Ok(decoded) = log.log_decode::<IPrivacyPool::LeafInserted>() {
-            let ev = decoded.inner.data;
-            if ev._leaf == new_commitment {
-                leaf_idx = ev._index.to::<u64>().checked_sub(1);
-            }
-        }
-    }
-    (blk, leaf_idx)
 }

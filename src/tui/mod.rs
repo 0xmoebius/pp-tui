@@ -3,12 +3,12 @@ pub mod theme;
 pub mod ui;
 
 use crate::chain::asp::fetch_and_verify_asp;
-use crate::chain::contracts::build_public_provider;
+use crate::chain::contracts::{build_public_provider, validate_proxy_url};
 use crate::chain::deposit::{
     execute_deposit, fetch_eoa_balances_and_configs, preview_net_deposit, EoaPoolBalance,
 };
 use crate::chain::sync::{recover_notes_from_chain, RecoverySummary, SyncProgress};
-use crate::config::{format_units, parse_units, pool_by_scope, MAINNET_POOLS};
+use crate::config::{format_units, parse_units, pool_by_scope, PoolConfig, MAINNET_POOLS};
 use crate::crypto::keys::{generate_new_mnemonic, validate_mnemonic};
 use crate::db::ChainCacheDb;
 use crate::prover::WithdrawProver;
@@ -17,23 +17,33 @@ use crate::tui::state::{AppMode, AppState, Popup, WorkspaceTab};
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use anyhow::Result;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 use crate::vault::{vault_exists, NoteView, UnlockedVault, VaultSettings};
 
 enum BgEvent {
+    UnlockFinished(Result<(UnlockedVault, ChainCacheDb), String>),
+    OnboardingFinished {
+        result: Result<(UnlockedVault, ChainCacheDb), String>,
+        run_scan: bool,
+    },
     ProverWarmed(Result<(), String>),
     BalancesLoaded {
         balances: Result<Vec<EoaPoolBalance>, String>,
         block_number: Option<u64>,
     },
-    AspLoaded(Result<(u64, U256, HashSet<U256>), String>),
+    AspLoaded(Result<(u64, HashSet<U256>), String>),
     QuoteLoaded(Result<QuoteResponse, String>),
     BusyLog {
         line: String,
@@ -59,15 +69,18 @@ pub async fn run_tui(data_dir: PathBuf) -> Result<()> {
 
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
         ratatui::restore();
         orig_hook(info);
     }));
 
     let mut terminal = ratatui::init();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
     let mut app = AppState::new(data_dir, exists);
     let (tx, mut rx) = mpsc::unbounded_channel::<BgEvent>();
 
     let res = event_loop(&mut terminal, &mut app, &tx, &mut rx).await;
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     app.lock_vault();
     res
@@ -81,7 +94,7 @@ async fn event_loop(
 ) -> Result<()> {
     loop {
         while let Ok(ev) = rx.try_recv() {
-            handle_bg_event(app, ev);
+            handle_bg_event(app, ev, tx);
         }
 
         terminal.draw(|f| ui::render(f, app))?;
@@ -91,18 +104,68 @@ async fn event_loop(
         }
 
         if event::poll(Duration::from_millis(60))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(app, key, tx);
                 }
+                Event::Paste(pasted) => {
+                    handle_paste(app, &pasted);
+                }
+                _ => {}
             }
         }
     }
     Ok(())
 }
 
-fn handle_bg_event(app: &mut AppState, ev: BgEvent) {
+fn handle_bg_event(app: &mut AppState, ev: BgEvent, tx: &mpsc::UnboundedSender<BgEvent>) {
     match ev {
+        BgEvent::UnlockFinished(res) => {
+            app.unlock.unlocking = false;
+            app.unlock.password.zeroize();
+            app.unlock.password.clear();
+            match res {
+                Ok((v, db)) => {
+                    app.status_banner =
+                        format!("Unlocked ({} spendable)", v.data.spendable_notes().len());
+                    app.withdraw.relayer_idx = v.data.settings.active_relayer_idx;
+                    app.vault = Some(v);
+                    app.db = Some(db);
+                    app.mode = AppMode::Workspace;
+                    app.tab = WorkspaceTab::Vault;
+                    spawn_post_unlock_tasks(app, tx);
+                }
+                Err(e) => {
+                    app.unlock.error = Some(e);
+                }
+            }
+        }
+        BgEvent::OnboardingFinished { result, run_scan } => {
+            app.onboarding.creating = false;
+            match result {
+                Ok((v, db)) => {
+                    app.onboarding.mnemonic.zeroize();
+                    app.onboarding.mnemonic.clear();
+                    app.onboarding.password.zeroize();
+                    app.onboarding.password.clear();
+                    app.onboarding.confirm_password.zeroize();
+                    app.onboarding.confirm_password.clear();
+                    app.withdraw.relayer_idx = v.data.settings.active_relayer_idx;
+                    app.vault = Some(v);
+                    app.db = Some(db);
+                    app.mode = AppMode::Workspace;
+                    app.tab = WorkspaceTab::Vault;
+                    app.status_banner = "Vault created".to_string();
+                    spawn_post_unlock_tasks(app, tx);
+                    if run_scan {
+                        trigger_recovery_scan(app, false, tx);
+                    }
+                }
+                Err(e) => {
+                    app.onboarding.error = Some(e);
+                }
+            }
+        }
         BgEvent::ProverWarmed(res) => {
             app.prover_warming = false;
             match res {
@@ -135,9 +198,8 @@ fn handle_bg_event(app: &mut AppState, ev: BgEvent) {
         BgEvent::AspLoaded(res) => {
             app.asp_loading = false;
             match res {
-                Ok((idx, root, labels)) => {
+                Ok((idx, labels)) => {
                     app.asp_set_index = Some(idx);
-                    app.asp_root = Some(root);
                     app.asp_approved_labels = Some(labels);
                     app.status_banner = format!("ASP Set #{idx} verified");
                 }
@@ -151,7 +213,6 @@ fn handle_bg_event(app: &mut AppState, ev: BgEvent) {
             match res {
                 Ok(q) => {
                     app.withdraw.live_quote = Some(q);
-                    app.withdraw.quote_fetched_at = Some(Instant::now());
                     app.withdraw.error = None;
                     app.status_banner = "Quote updated".to_string();
                 }
@@ -273,7 +334,11 @@ fn handle_bg_event(app: &mut AppState, ev: BgEvent) {
                             lines.push(format!("extraGas swap tx: {swap}"));
                         }
                         *done_message = Some("Withdrawal relayed".to_string());
+                        app.withdraw.amount_input.zeroize();
                         app.withdraw.amount_input.clear();
+                        app.withdraw.recipient_input.zeroize();
+                        app.withdraw.recipient_input.clear();
+                        app.withdraw.note = None;
                         app.withdraw.live_quote = None;
                         app.status_banner = format!("Withdrawal relayed: {}", w.tx_hash);
                     }
@@ -299,7 +364,6 @@ fn spawn_post_unlock_tasks(app: &mut AppState, tx: &mpsc::UnboundedSender<BgEven
             let _ = tx_p.send(BgEvent::ProverWarmed(res));
         });
     }
-    trigger_refresh_balances(app, tx);
     trigger_refresh_asp(app, tx);
 }
 
@@ -309,14 +373,15 @@ fn trigger_refresh_balances(app: &mut AppState, tx: &mpsc::UnboundedSender<BgEve
     };
     app.balances_loading = true;
     let rpc = v.data.settings.rpc_url.clone();
+    let socks = v.data.settings.socks5_proxy.clone();
     let eoa = v.eoa.address;
     let tx_b = tx.clone();
     tokio::spawn(async move {
-        let blk = match build_public_provider(&rpc) {
+        let blk = match build_public_provider(&rpc, socks.as_deref()) {
             Ok(p) => p.get_block_number().await.ok(),
             Err(_) => None,
         };
-        let balances = fetch_eoa_balances_and_configs(&rpc, eoa)
+        let balances = fetch_eoa_balances_and_configs(&rpc, eoa, socks.as_deref())
             .await
             .map_err(|e| format!("{e:#}"));
         let _ = tx_b.send(BgEvent::BalancesLoaded {
@@ -331,7 +396,7 @@ fn trigger_refresh_asp(app: &mut AppState, tx: &mpsc::UnboundedSender<BgEvent>) 
         return;
     };
     app.asp_loading = true;
-    let rpc = v.data.settings.rpc_url.clone();
+    let rpc = v.data.settings.effective_withdraw_rpc().to_string();
     let gateways = v.data.settings.ipfs_gateways.clone();
     let socks = v.data.settings.socks5_proxy.clone();
     let db_c = db.clone();
@@ -339,7 +404,7 @@ fn trigger_refresh_asp(app: &mut AppState, tx: &mpsc::UnboundedSender<BgEvent>) 
     tokio::spawn(async move {
         let res = fetch_and_verify_asp(&rpc, &db_c, &gateways, socks.as_deref())
             .await
-            .map(|st| (st.set_index, st.root, st.approved_labels))
+            .map(|st| (st.set_index, st.approved_labels))
             .map_err(|e| format!("{e:#}"));
         let _ = tx_a.send(BgEvent::AspLoaded(res));
     });
@@ -357,6 +422,7 @@ fn trigger_recovery_scan(app: &mut AppState, force_full: bool, tx: &mpsc::Unboun
         progress_pct: Some(5),
         done_message: None,
         is_error: false,
+        refresh_balances_on_close: false,
     };
 
     let rpc = vault.data.settings.rpc_url.clone();
@@ -416,27 +482,183 @@ fn handle_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSender<BgEv
     }
 }
 
+fn spawn_step_log_forwarder(
+    tx: &mpsc::UnboundedSender<BgEvent>,
+    start: u16,
+    step_inc: u16,
+    cap: u16,
+) -> mpsc::UnboundedSender<String> {
+    let (stx, mut srx) = mpsc::unbounded_channel::<String>();
+    let tx_log = tx.clone();
+    tokio::spawn(async move {
+        let mut step = start;
+        while let Some(msg) = srx.recv().await {
+            step = (step + step_inc).min(cap);
+            let _ = tx_log.send(BgEvent::BusyLog {
+                line: msg,
+                pct: Some(step),
+            });
+        }
+    });
+    stx
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 0x3f] as char);
+        out.push(TABLE[(n >> 12) & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    let encoded = base64_encode(text.as_bytes());
+    let mut stdout = std::io::stdout();
+    write!(stdout, "\x1b]52;c;{encoded}\x07")?;
+    stdout.flush()?;
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut child) = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    Ok(())
+}
+
+fn handle_paste(app: &mut AppState, raw: &str) {
+    let no_nl: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    if no_nl.is_empty() {
+        return;
+    }
+
+    match &mut app.popup {
+        Popup::ExportKeyPrompt {
+            password,
+            revealed_hex: None,
+            ..
+        } => {
+            password.push_str(&no_nl);
+            return;
+        }
+        Popup::Deposit => {
+            for c in no_nl.chars() {
+                if c.is_ascii_digit() || c == '.' {
+                    app.deposit.amount_input.push(c);
+                }
+            }
+            app.deposit.error = None;
+            return;
+        }
+        Popup::Withdraw => {
+            match app.withdraw.focused {
+                0 => {
+                    for c in no_nl.chars() {
+                        if c.is_ascii_digit() || c == '.' {
+                            app.withdraw.amount_input.push(c);
+                        }
+                    }
+                    app.withdraw.live_quote = None;
+                    app.withdraw.error = None;
+                }
+                1 => {
+                    for c in no_nl.trim().chars() {
+                        if c.is_ascii_hexdigit() || c == 'x' || c == 'X' {
+                            app.withdraw.recipient_input.push(c);
+                        }
+                    }
+                    app.withdraw.live_quote = None;
+                    app.withdraw.error = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        Popup::None => {}
+        _ => return,
+    }
+
+    match app.mode {
+        AppMode::Unlock if !app.unlock.unlocking => {
+            app.unlock.password.push_str(&no_nl);
+        }
+        AppMode::Onboarding if !app.onboarding.creating => {
+            let ob = &mut app.onboarding;
+            match ob.focused_field {
+                0 => {
+                    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !normalized.is_empty() {
+                        if !ob.mnemonic.is_empty() && !ob.mnemonic.ends_with(' ') {
+                            ob.mnemonic.push(' ');
+                        }
+                        ob.mnemonic.push_str(&normalized);
+                    }
+                }
+                1 => ob.rpc_url.push_str(no_nl.trim()),
+                2 => ob.password.push_str(&no_nl),
+                3 => ob.confirm_password.push_str(&no_nl),
+                _ => {}
+            }
+        }
+        AppMode::Workspace if app.tab == WorkspaceTab::Settings && app.settings.editing => {
+            app.settings.edit_buf.push_str(no_nl.trim());
+        }
+        _ => {}
+    }
+}
+
 fn handle_popup_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSender<BgEvent>) {
     match &app.popup {
         Popup::None => {}
         Popup::BusyOverlay { .. } => {
+            let mut close_and_refresh: Option<bool> = None;
             if let Popup::BusyOverlay {
                 done_message,
                 lines,
+                refresh_balances_on_close,
                 ..
             } = &mut app.popup
             {
                 if done_message.is_some()
                     && matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
                 {
-                    app.popup = Popup::None;
-                    trigger_refresh_balances(app, tx);
+                    close_and_refresh = Some(*refresh_balances_on_close);
                 } else if done_message.is_none() && key.code == KeyCode::Esc {
                     if let Some(ref flag) = app.recovery_cancel {
                         if !flag.swap(true, Ordering::Relaxed) {
                             lines.push("Cancelling after current window...".to_string());
                         }
                     }
+                }
+            }
+            if let Some(refresh) = close_and_refresh {
+                app.popup = Popup::None;
+                if refresh {
+                    trigger_refresh_balances(app, tx);
                 }
             }
         }
@@ -449,6 +671,13 @@ fn handle_popup_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
                 KeyCode::Char('h') => {
                     toggle_note_hidden_at(app, idx);
                     app.popup = Popup::None;
+                }
+                KeyCode::Char('c') => {
+                    if let Some(n) = app.visible_notes().get(idx) {
+                        if copy_to_clipboard(&n.tx_hash).is_ok() {
+                            app.status_banner = "Tx hash copied".to_string();
+                        }
+                    }
                 }
                 KeyCode::Char('w') => {
                     let target = app.visible_notes().get(idx).cloned();
@@ -487,21 +716,10 @@ fn handle_popup_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
                         progress_pct: Some(15),
                         done_message: None,
                         is_error: false,
+                        refresh_balances_on_close: true,
                     };
 
-                    let (stx, mut srx) = mpsc::unbounded_channel::<String>();
-                    let tx_log = tx.clone();
-                    tokio::spawn(async move {
-                        let mut step = 20u16;
-                        while let Some(msg) = srx.recv().await {
-                            step = (step + 15).min(90);
-                            let _ = tx_log.send(BgEvent::BusyLog {
-                                line: msg,
-                                pct: Some(step),
-                            });
-                        }
-                    });
-
+                    let stx = spawn_step_log_forwarder(tx, 20, 15, 90);
                     let tx_done = tx.clone();
                     tokio::spawn(async move {
                         let res = execute_deposit(&rpc, &mut vault, &db, &pool, amt, Some(stx))
@@ -520,13 +738,14 @@ fn handle_popup_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
             recipient,
             relayer_url,
             extra_gas,
-            ..
+            quote,
         } => {
             let note_c = (**note).clone();
             let amt = *amount;
             let recip = *recipient;
             let rel = relayer_url.clone();
             let eg = *extra_gas;
+            let quote_c = (**quote).clone();
 
             match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => app.popup = Popup::Withdraw,
@@ -539,32 +758,24 @@ fn handle_popup_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
                         app.popup = Popup::None;
                         return;
                     };
-                    let rpc = vault.data.settings.rpc_url.clone();
+                    let cached_max_bps = app
+                        .eoa_balances
+                        .iter()
+                        .find(|b| b.pool.address == pool.address)
+                        .map(|b| b.max_relay_fee_bps);
                     app.popup = Popup::BusyOverlay {
                         title: format!("PROVING & RELAYING {}", pool.symbol),
                         lines: vec!["Preparing withdrawal...".to_string()],
                         progress_pct: Some(10),
                         done_message: None,
                         is_error: false,
+                        refresh_balances_on_close: false,
                     };
 
-                    let (stx, mut srx) = mpsc::unbounded_channel::<String>();
-                    let tx_log = tx.clone();
-                    tokio::spawn(async move {
-                        let mut step = 20u16;
-                        while let Some(msg) = srx.recv().await {
-                            step = (step + 14).min(92);
-                            let _ = tx_log.send(BgEvent::BusyLog {
-                                line: msg,
-                                pct: Some(step),
-                            });
-                        }
-                    });
-
+                    let stx = spawn_step_log_forwarder(tx, 20, 14, 92);
                     let tx_done = tx.clone();
                     tokio::spawn(async move {
                         let res = execute_withdrawal(
-                            &rpc,
                             &rel,
                             &mut vault,
                             &db,
@@ -573,6 +784,8 @@ fn handle_popup_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
                             amt,
                             recip,
                             eg,
+                            quote_c,
+                            cached_max_bps,
                             Some(stx),
                         )
                         .await
@@ -591,45 +804,66 @@ fn handle_popup_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
                     (false, String::new())
                 }
             });
+            enum ExportAction {
+                None,
+                Close,
+                Copied,
+            }
+            let mut action = ExportAction::None;
             if let Popup::ExportKeyPrompt {
                 password,
                 revealed_hex,
                 error,
             } = &mut app.popup
             {
-                if revealed_hex.is_some() {
-                    if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                        app.popup = Popup::None;
-                    }
-                    return;
-                }
-                match key.code {
-                    KeyCode::Esc => app.popup = Popup::None,
-                    KeyCode::Backspace => {
-                        password.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        password.push(c);
-                    }
-                    KeyCode::Enter => {
-                        if let Some((ok, hex_key)) = vault_verify {
-                            if ok {
-                                *revealed_hex = Some(hex_key);
-                                *error = None;
-                            } else {
-                                *error = Some("Invalid vault password".to_string());
-                                password.clear();
+                if let Some(ref hex_key) = revealed_hex {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter => action = ExportAction::Close,
+                        KeyCode::Char('c') => {
+                            if copy_to_clipboard(hex_key).is_ok() {
+                                action = ExportAction::Copied;
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                } else {
+                    match key.code {
+                        KeyCode::Esc => action = ExportAction::Close,
+                        KeyCode::Backspace => {
+                            password.pop();
+                        }
+                        KeyCode::Char(c) => {
+                            password.push(c);
+                        }
+                        KeyCode::Enter => {
+                            if let Some((ok, hex_key)) = vault_verify {
+                                password.zeroize();
+                                password.clear();
+                                if ok {
+                                    *revealed_hex = Some(hex_key);
+                                    *error = None;
+                                } else {
+                                    *error = Some("Invalid vault password".to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+            }
+            match action {
+                ExportAction::Close => app.clear_popup_zeroizing(),
+                ExportAction::Copied => app.status_banner = "Private key copied".to_string(),
+                ExportAction::None => {}
             }
         }
     }
 }
 
 fn handle_unlock_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSender<BgEvent>) {
+    if app.unlock.unlocking {
+        return;
+    }
     match key.code {
         KeyCode::Esc => app.should_quit = true,
         KeyCode::Char('q') if app.unlock.password.is_empty() => app.should_quit = true,
@@ -641,38 +875,32 @@ fn handle_unlock_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSend
         }
         KeyCode::Enter => {
             app.unlock.error = None;
-            match UnlockedVault::unlock(app.vault_path.clone(), &app.unlock.password) {
-                Ok(v) => {
-                    let db = match ChainCacheDb::open(&app.db_path) {
-                        Ok(db) => db,
-                        Err(e) => {
-                            app.unlock.error = Some(format!("SQLite error: {e}"));
-                            return;
-                        }
-                    };
-                    app.unlock.password.clear();
-                    app.status_banner = format!(
-                        "Unlocked ({} spendable)",
-                        v.data.spendable_notes().len()
-                    );
-                    app.withdraw.relayer_idx = v.data.settings.active_relayer_idx;
-                    app.vault = Some(v);
-                    app.db = Some(db);
-                    app.mode = AppMode::Workspace;
-                    app.tab = WorkspaceTab::Vault;
-                    spawn_post_unlock_tasks(app, tx);
-                }
-                Err(e) => {
-                    app.unlock.error = Some(format!("{e:#}"));
-                    app.unlock.password.clear();
-                }
-            }
+            app.unlock.unlocking = true;
+            let vault_path = app.vault_path.clone();
+            let db_path = app.db_path.clone();
+            let mut pw = app.unlock.password.clone();
+            app.unlock.password.zeroize();
+            app.unlock.password.clear();
+            let tx_u = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let res = UnlockedVault::unlock(vault_path, &pw)
+                    .and_then(|v| {
+                        let db = ChainCacheDb::open(&db_path)?;
+                        Ok((v, db))
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                pw.zeroize();
+                let _ = tx_u.send(BgEvent::UnlockFinished(res));
+            });
         }
         _ => {}
     }
 }
 
 fn handle_onboarding_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSender<BgEvent>) {
+    if app.onboarding.creating {
+        return;
+    }
     let ob = &mut app.onboarding;
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -748,41 +976,27 @@ fn handle_onboarding_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::Unbounded
                 ..Default::default()
             };
             let do_scan = ob.run_initial_scan;
+            let mut pw = ob.password.clone();
+            let mut mnemonic = ob.mnemonic.clone();
+            let vault_path = app.vault_path.clone();
+            let db_path = app.db_path.clone();
+            ob.creating = true;
 
-            let vault = match UnlockedVault::create_and_save(
-                app.vault_path.clone(),
-                &ob.password,
-                &ob.mnemonic,
-                settings,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    ob.error = Some(format!("{e:#}"));
-                    return;
-                }
-            };
-            let db = match ChainCacheDb::open(&app.db_path) {
-                Ok(d) => d,
-                Err(e) => {
-                    ob.error = Some(format!("SQLite init failed: {e}"));
-                    return;
-                }
-            };
-
-            ob.mnemonic.clear();
-            ob.password.clear();
-            ob.confirm_password.clear();
-            app.withdraw.relayer_idx = vault.data.settings.active_relayer_idx;
-            app.vault = Some(vault);
-            app.db = Some(db);
-            app.mode = AppMode::Workspace;
-            app.tab = WorkspaceTab::Vault;
-            app.status_banner = "Vault created".to_string();
-
-            spawn_post_unlock_tasks(app, tx);
-            if do_scan {
-                trigger_recovery_scan(app, false, tx);
-            }
+            let tx_o = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let res = UnlockedVault::create_and_save(vault_path, &pw, &mnemonic, settings)
+                    .and_then(|v| {
+                        let db = ChainCacheDb::open(&db_path)?;
+                        Ok((v, db))
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                pw.zeroize();
+                mnemonic.zeroize();
+                let _ = tx_o.send(BgEvent::OnboardingFinished {
+                    result: res,
+                    run_scan: do_scan,
+                });
+            });
         }
         _ => {}
     }
@@ -849,11 +1063,18 @@ fn toggle_note_hidden_at(app: &mut AppState, idx: usize) {
     }
 }
 
-fn open_deposit_modal(app: &mut AppState, pool_idx: usize) {
+fn open_deposit_modal(
+    app: &mut AppState,
+    pool_idx: usize,
+    tx: &mpsc::UnboundedSender<BgEvent>,
+) {
     app.deposit.selected_pool_idx = pool_idx.min(MAINNET_POOLS.len().saturating_sub(1));
     app.deposit.amount_input.clear();
     app.deposit.error = None;
     app.popup = Popup::Deposit;
+    if app.eoa_balances.is_empty() && !app.balances_loading {
+        trigger_refresh_balances(app, tx);
+    }
 }
 
 fn open_withdraw_modal(app: &mut AppState, note: NoteView) {
@@ -863,10 +1084,12 @@ fn open_withdraw_modal(app: &mut AppState, note: NoteView) {
         .map(|v| v.data.settings.active_relayer_idx)
         .unwrap_or(0);
     app.withdraw.note = Some(note);
+    app.withdraw.amount_input.zeroize();
     app.withdraw.amount_input.clear();
+    app.withdraw.recipient_input.zeroize();
+    app.withdraw.recipient_input.clear();
     app.withdraw.focused = 0;
     app.withdraw.live_quote = None;
-    app.withdraw.quote_fetched_at = None;
     app.withdraw.quote_loading = false;
     app.withdraw.error = None;
     app.popup = Popup::Withdraw;
@@ -904,7 +1127,7 @@ fn handle_vault_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
                         .and_then(|n| MAINNET_POOLS.iter().position(|p| p.scope == n.scope))
                 })
                 .unwrap_or(0);
-            open_deposit_modal(app, pool_idx);
+            open_deposit_modal(app, pool_idx, tx);
         }
         KeyCode::Char('w') => {
             if let Some(target) = app.visible_notes().get(app.selected_note_row).cloned() {
@@ -912,6 +1135,14 @@ fn handle_vault_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSende
                     open_withdraw_modal(app, target);
                 } else {
                     app.status_banner = "Selected note is spent".to_string();
+                }
+            }
+        }
+        KeyCode::Char('c') => {
+            if let Some(ref v) = app.vault {
+                let addr = format!("{:#x}", v.eoa.address);
+                if copy_to_clipboard(&addr).is_ok() {
+                    app.status_banner = "Deposit EOA copied".to_string();
                 }
             }
         }
@@ -1032,6 +1263,61 @@ fn fill_max_deposit(app: &mut AppState) {
     }
 }
 
+struct ValidatedWithdraw {
+    note: NoteView,
+    pool: &'static PoolConfig,
+    amount: U256,
+    recipient: Address,
+    relayer_url: String,
+    extra_gas: bool,
+}
+
+fn validate_withdraw_inputs(app: &AppState) -> Result<ValidatedWithdraw, String> {
+    let Some(ref v) = app.vault else {
+        return Err("Vault locked".to_string());
+    };
+    let Some(note) = app.withdraw.note.clone() else {
+        return Err("No note selected".to_string());
+    };
+    let Some(pool) = pool_by_scope(note.scope) else {
+        return Err("Unknown note pool".to_string());
+    };
+    let amount = match parse_units(&app.withdraw.amount_input, pool.decimals) {
+        Ok(val) if !val.is_zero() && val <= note.value => val,
+        Ok(_) => return Err("Amount must be > 0 and <= note value".to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let recipient: Address = match app.withdraw.recipient_input.trim().parse() {
+        Ok(a) if a != Address::ZERO => a,
+        _ => return Err("Invalid non-zero recipient address".to_string()),
+    };
+    if recipient == v.eoa.address {
+        return Err("Recipient cannot be your embedded Deposit EOA".to_string());
+    }
+    let Some(relayer_url) = v
+        .data
+        .settings
+        .relayers
+        .get(app.withdraw.relayer_idx)
+        .cloned()
+    else {
+        return Err("No relayer configured".to_string());
+    };
+    let extra_gas = if pool.is_native {
+        false
+    } else {
+        app.withdraw.extra_gas
+    };
+    Ok(ValidatedWithdraw {
+        note,
+        pool,
+        amount,
+        recipient,
+        relayer_url,
+        extra_gas,
+    })
+}
+
 fn handle_withdraw_modal_key(
     app: &mut AppState,
     key: KeyEvent,
@@ -1114,61 +1400,32 @@ fn handle_withdraw_modal_key(
             }
         }
         KeyCode::Enter => {
-            if app.withdraw.live_quote.is_none() {
+            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+            let quote_fresh = app
+                .withdraw
+                .live_quote
+                .as_ref()
+                .is_some_and(|q| q.fee_commitment.expiration > now_ms.saturating_add(5_000));
+            if !quote_fresh {
                 trigger_fetch_quote(app, tx);
                 return;
             }
-            let Some(note) = app.withdraw.note.clone() else {
-                app.withdraw.error = Some("No note selected".to_string());
-                return;
-            };
-            let Some(pool) = pool_by_scope(note.scope) else {
-                return;
-            };
-            let amt = match parse_units(&app.withdraw.amount_input, pool.decimals) {
-                Ok(v) if !v.is_zero() && v <= note.value => v,
-                Ok(_) => {
-                    app.withdraw.error = Some("Amount must be > 0 and <= note value".to_string());
-                    return;
-                }
+            let validated = match validate_withdraw_inputs(app) {
+                Ok(v) => v,
                 Err(e) => {
-                    app.withdraw.error = Some(e.to_string());
+                    app.withdraw.error = Some(e);
                     return;
                 }
             };
-            let recipient: Address = match app.withdraw.recipient_input.trim().parse() {
-                Ok(a) if a != Address::ZERO => a,
-                _ => {
-                    app.withdraw.error = Some("Invalid non-zero recipient address".to_string());
-                    return;
-                }
-            };
-            if let Some(ref v) = app.vault {
-                if recipient == v.eoa.address {
-                    app.withdraw.error =
-                        Some("Recipient cannot be your embedded Deposit EOA".to_string());
-                    return;
-                }
-            }
             let Some(quote) = app.withdraw.live_quote.clone() else {
                 return;
             };
-            let relayer_url = app
-                .vault
-                .as_ref()
-                .and_then(|v| v.data.settings.relayers.get(app.withdraw.relayer_idx))
-                .cloned()
-                .unwrap_or_default();
             app.popup = Popup::ConfirmWithdraw {
-                note: Box::new(note),
-                amount: amt,
-                recipient,
-                relayer_url,
-                extra_gas: if pool.is_native {
-                    false
-                } else {
-                    app.withdraw.extra_gas
-                },
+                note: Box::new(validated.note),
+                amount: validated.amount,
+                recipient: validated.recipient,
+                relayer_url: validated.relayer_url,
+                extra_gas: validated.extra_gas,
                 quote: Box::new(quote),
             };
         }
@@ -1187,54 +1444,20 @@ fn fill_full_withdraw(app: &mut AppState) {
 }
 
 fn trigger_fetch_quote(app: &mut AppState, tx: &mpsc::UnboundedSender<BgEvent>) {
+    let validated = match validate_withdraw_inputs(app) {
+        Ok(v) => v,
+        Err(e) => {
+            app.withdraw.error = Some(e);
+            return;
+        }
+    };
     let Some(ref v) = app.vault else {
         return;
-    };
-    let Some(note) = app.withdraw.note.clone() else {
-        app.withdraw.error = Some("No note selected".to_string());
-        return;
-    };
-    let Some(pool) = pool_by_scope(note.scope) else {
-        return;
-    };
-    let amt = match parse_units(&app.withdraw.amount_input, pool.decimals) {
-        Ok(val) if !val.is_zero() && val <= note.value => val,
-        _ => {
-            app.withdraw.error = Some("Invalid withdrawal amount".to_string());
-            return;
-        }
-    };
-    let recipient: Address = match app.withdraw.recipient_input.trim().parse() {
-        Ok(a) if a != Address::ZERO => a,
-        _ => {
-            app.withdraw.error = Some("Invalid recipient Ethereum address".to_string());
-            return;
-        }
-    };
-    if recipient == v.eoa.address {
-        app.withdraw.error = Some("Recipient cannot be your embedded Deposit EOA".to_string());
-        return;
-    }
-    let Some(relayer_url) = v
-        .data
-        .settings
-        .relayers
-        .get(app.withdraw.relayer_idx)
-        .cloned()
-    else {
-        app.withdraw.error = Some("No relayer configured".to_string());
-        return;
-    };
-
-    let extra_gas = if pool.is_native {
-        false
-    } else {
-        app.withdraw.extra_gas
     };
     let max_bps = app
         .eoa_balances
         .iter()
-        .find(|b| b.pool.address == pool.address)
+        .find(|b| b.pool.address == validated.pool.address)
         .map(|b| b.max_relay_fee_bps);
     let socks = v.data.settings.socks5_proxy.clone();
 
@@ -1243,11 +1466,11 @@ fn trigger_fetch_quote(app: &mut AppState, tx: &mpsc::UnboundedSender<BgEvent>) 
     let tx_q = tx.clone();
     tokio::spawn(async move {
         let res = fetch_relayer_quote(
-            &relayer_url,
-            pool,
-            amt,
-            recipient,
-            extra_gas,
+            &validated.relayer_url,
+            validated.pool,
+            validated.amount,
+            validated.recipient,
+            validated.extra_gas,
             max_bps,
             socks.as_deref(),
         )
@@ -1273,17 +1496,36 @@ fn handle_settings_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSe
             KeyCode::Enter => {
                 let val = app.settings.edit_buf.trim().to_string();
                 let idx = app.settings.selected_field;
+                let mut clear_balances = false;
+                let mut refresh_asp = false;
+                let mut sync_relayer_idx = None;
                 if let Some(ref mut v) = app.vault {
                     match idx {
                         0 => {
                             if reqwest::Url::parse(&val).is_ok() {
                                 v.data.settings.rpc_url = val;
+                                clear_balances = true;
+                                refresh_asp = true;
                                 app.settings.status = Some("Saved RPC URL".to_string());
                             } else {
                                 app.settings.status = Some("Invalid URL".to_string());
                             }
                         }
-                        2 => {
+                        1 => {
+                            if val.is_empty() {
+                                v.data.settings.withdraw_rpc_url = None;
+                                refresh_asp = true;
+                                app.settings.status =
+                                    Some("Withdraw RPC cleared (uses RPC URL)".to_string());
+                            } else if reqwest::Url::parse(&val).is_ok() {
+                                v.data.settings.withdraw_rpc_url = Some(val);
+                                refresh_asp = true;
+                                app.settings.status = Some("Saved Withdraw RPC".to_string());
+                            } else {
+                                app.settings.status = Some("Invalid URL".to_string());
+                            }
+                        }
+                        3 => {
                             if reqwest::Url::parse(&val).is_ok() {
                                 if !v.data.settings.relayers.contains(&val) {
                                     v.data.settings.relayers.push(val.clone());
@@ -1292,13 +1534,14 @@ fn handle_settings_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSe
                                     v.data.settings.relayers.iter().position(|r| r == &val)
                                 {
                                     v.data.settings.active_relayer_idx = pos;
+                                    sync_relayer_idx = Some(pos);
                                 }
                                 app.settings.status = Some("Added & activated relayer".to_string());
                             } else {
                                 app.settings.status = Some("Invalid relayer URL".to_string());
                             }
                         }
-                        3 => {
+                        4 => {
                             if reqwest::Url::parse(&val).is_ok() {
                                 v.data.settings.ipfs_gateways.retain(|g| g != &val);
                                 v.data.settings.ipfs_gateways.insert(0, val);
@@ -1307,12 +1550,26 @@ fn handle_settings_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSe
                                 app.settings.status = Some("Invalid gateway URL".to_string());
                             }
                         }
-                        4 => {
-                            v.data.settings.socks5_proxy =
-                                if val.is_empty() { None } else { Some(val) };
-                            app.settings.status = Some("Updated SOCKS5 proxy setting".to_string());
-                        }
                         5 => {
+                            if val.is_empty() {
+                                v.data.settings.socks5_proxy = None;
+                                refresh_asp = true;
+                                app.settings.status = Some("Cleared SOCKS5 proxy".to_string());
+                            } else {
+                                match validate_proxy_url(&val) {
+                                    Ok(norm) => {
+                                        v.data.settings.socks5_proxy = Some(norm.clone());
+                                        refresh_asp = true;
+                                        app.settings.status =
+                                            Some(format!("Saved proxy ({norm})"));
+                                    }
+                                    Err(e) => {
+                                        app.settings.status = Some(format!("{e}"));
+                                    }
+                                }
+                            }
+                        }
+                        6 => {
                             if let Ok(n) = val.parse::<u64>() {
                                 v.data.settings.log_chunk_size = n.clamp(2_000, 500_000);
                                 app.settings.status = Some("Updated log chunk size".to_string());
@@ -1324,6 +1581,16 @@ fn handle_settings_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSe
                     }
                     let _ = v.save();
                 }
+                if let Some(pos) = sync_relayer_idx {
+                    app.withdraw.relayer_idx = pos;
+                }
+                if clear_balances {
+                    app.eoa_balances.clear();
+                    app.rpc_block_number = None;
+                }
+                if refresh_asp {
+                    trigger_refresh_asp(app, tx);
+                }
                 app.settings.editing = false;
                 app.settings.edit_buf.clear();
             }
@@ -1332,50 +1599,74 @@ fn handle_settings_key(app: &mut AppState, key: KeyEvent, tx: &mpsc::UnboundedSe
         return;
     }
 
+    let cycle_relayer = |app: &mut AppState, forward: bool| {
+        if let Some(ref mut v) = app.vault {
+            let len = v.data.settings.relayers.len();
+            if len > 0 {
+                let cur = v.data.settings.active_relayer_idx;
+                let next = if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                };
+                v.data.settings.active_relayer_idx = next;
+                app.withdraw.relayer_idx = next;
+                let _ = v.save();
+                app.settings.status = Some("Switched active relayer".to_string());
+            }
+        }
+    };
+
     match key.code {
         KeyCode::Tab => app.tab = app.tab.next(),
         KeyCode::BackTab => app.tab = app.tab.prev(),
         KeyCode::Char('j') | KeyCode::Down => {
-            app.settings.selected_field = (app.settings.selected_field + 1) % 6;
+            app.settings.selected_field = (app.settings.selected_field + 1) % 7;
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            app.settings.selected_field = (app.settings.selected_field + 5) % 6;
+            app.settings.selected_field = (app.settings.selected_field + 6) % 7;
         }
-        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
-            if app.settings.selected_field == 1 =>
+        KeyCode::Left if app.settings.selected_field == 2 => cycle_relayer(app, false),
+        KeyCode::Right | KeyCode::Char(' ') if app.settings.selected_field == 2 => {
+            cycle_relayer(app, true);
+        }
+        KeyCode::Char('d') | KeyCode::Backspace | KeyCode::Delete
+            if app.settings.selected_field == 2 =>
         {
             if let Some(ref mut v) = app.vault {
-                let len = v.data.settings.relayers.len();
-                if len > 0 {
-                    v.data.settings.active_relayer_idx =
-                        (v.data.settings.active_relayer_idx + 1) % len;
+                if v.data.settings.relayers.len() > 1 {
+                    let rm_idx = v
+                        .data
+                        .settings
+                        .active_relayer_idx
+                        .min(v.data.settings.relayers.len() - 1);
+                    v.data.settings.relayers.remove(rm_idx);
+                    if v.data.settings.active_relayer_idx >= v.data.settings.relayers.len() {
+                        v.data.settings.active_relayer_idx = v.data.settings.relayers.len() - 1;
+                    }
                     app.withdraw.relayer_idx = v.data.settings.active_relayer_idx;
                     let _ = v.save();
-                    app.settings.status = Some("Switched active relayer".to_string());
+                    app.settings.status = Some("Removed relayer".to_string());
+                } else {
+                    app.settings.status = Some("Cannot remove last relayer".to_string());
                 }
             }
         }
         KeyCode::Enter => {
             let idx = app.settings.selected_field;
-            if idx == 1 {
-                if let Some(ref mut v) = app.vault {
-                    let len = v.data.settings.relayers.len();
-                    if len > 0 {
-                        v.data.settings.active_relayer_idx =
-                            (v.data.settings.active_relayer_idx + 1) % len;
-                        let _ = v.save();
-                    }
-                }
+            if idx == 2 {
+                cycle_relayer(app, true);
                 return;
             }
             if let Some(ref v) = app.vault {
                 let s = &v.data.settings;
                 app.settings.edit_buf = match idx {
                     0 => s.rpc_url.clone(),
-                    2 => String::new(),
-                    3 => s.ipfs_gateways.first().cloned().unwrap_or_default(),
-                    4 => s.socks5_proxy.clone().unwrap_or_default(),
-                    5 => s.log_chunk_size.to_string(),
+                    1 => s.withdraw_rpc_url.clone().unwrap_or_default(),
+                    3 => String::new(),
+                    4 => s.ipfs_gateways.first().cloned().unwrap_or_default(),
+                    5 => s.socks5_proxy.clone().unwrap_or_default(),
+                    6 => s.log_chunk_size.to_string(),
                     _ => String::new(),
                 };
                 app.settings.editing = true;
